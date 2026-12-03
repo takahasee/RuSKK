@@ -3337,10 +3337,10 @@ async fn test_proxy_context_ranking_tracks_registered_non_kanji_context() {
 
 /// 見出し語補完（opcode 4）において：
 /// 1. `yaskkserv2` の辞書順 64 件上限から脱落した `frequencies` 登録見出し語（`かいしゃ`）が先頭に注入されること
-/// 2. 直前確定文脈（`病院`）と同一ターゲット（`診る`）を共有する fastText 拡張語（`主治医` -> `しゅじい`）が、
-///    文脈を一切汚染することなく `4しゅ ` の第1補完候補に昇格すること
+/// 2. 直前確定文脈（`病院`）と同一ターゲット（`診る`）を共有する文脈語（`症状` -> `しょうじょう`）が、
+///    文脈を一切汚染することなく `4しょ ` の第1補完候補に昇格すること
 #[tokio::test]
-async fn test_proxy_completion_ranks_and_injects_frequency_and_fasttext_context() {
+async fn test_proxy_completion_ranks_and_injects_frequency_and_context() {
     let yaskk_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let yaskk_addr = yaskk_listener.local_addr().unwrap();
     let yaskk_handle = tokio::spawn(async move {
@@ -3358,9 +3358,9 @@ async fn test_proxy_completion_ranks_and_injects_frequency_and_fasttext_context(
                             .await;
                     } else if req.starts_with("1びょういん ".as_bytes()) {
                         let _ = stream.write_all("1/病院/\n".as_bytes()).await;
-                    } else if req.starts_with("4しゅ ".as_bytes()) {
+                    } else if req.starts_with("4しょ ".as_bytes()) {
                         let _ = stream
-                            .write_all("1/しゅ/しゅー/しゅだいか/しゅじい/\n".as_bytes())
+                            .write_all("1/しょ/しょー/しょうせつ/しょうじょう/\n".as_bytes())
                             .await;
                     } else if req.starts_with("1みr ".as_bytes()) {
                         let _ = stream.write_all("1/見/観/診/\n".as_bytes()).await;
@@ -3380,8 +3380,8 @@ async fn test_proxy_completion_ranks_and_injects_frequency_and_fasttext_context(
     });
     for (ctx, target, sc) in [
         ("病院", "診る", 10u64),
-        ("主治医", "診る", 6),
-        ("主題歌", "歌う", 6),
+        ("症状", "診る", 10),
+        ("小説", "書く", 10),
     ] {
         predictor
             .context_frequencies
@@ -3436,19 +3436,19 @@ async fn test_proxy_completion_ranks_and_injects_frequency_and_fasttext_context(
 
     #[cfg(target_os = "macos")]
     {
-        // 2. 「病院」を変換し、直後に「4しゅ 」を補完すると、同一「診る」クラスタの「しゅじい」（主治医）が
-        //    「しゅだいか」（主題歌）を抑えて第1候補に昇格すること
+        // 2. 「病院」を変換し、直後に「4しょ 」を補完すると、同一「診る」クラスタの「しょうじょう」（症状）が
+        //    「しょうせつ」（小説）を抑えて第1候補に昇格すること
         tokio::time::sleep(Duration::from_millis(60)).await;
         client.write_all("1びょういん \n".as_bytes()).await.unwrap();
         let n = client.read(&mut buf).await.unwrap();
         assert_eq!(String::from_utf8_lossy(&buf[..n]), "1/病院/\n");
 
         tokio::time::sleep(Duration::from_millis(60)).await;
-        client.write_all("4しゅ \n".as_bytes()).await.unwrap();
+        client.write_all("4しょ \n".as_bytes()).await.unwrap();
         let n = client.read(&mut buf).await.unwrap();
         assert_eq!(
             String::from_utf8_lossy(&buf[..n]),
-            "1/しゅじい/しゅだいか/しゅ/しゅー/\n"
+            "1/しょうじょう/しょうせつ/しょ/しょー/\n"
         );
 
         // 3. 補完リクエストは保留中文脈を汚染しないため、続けて「1みr 」を変換すると「病院」の文脈で「診」が第1候補になること

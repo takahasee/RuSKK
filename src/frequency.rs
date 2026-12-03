@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use tracing::debug;
 
 /// 見出し語補完（`Request::Completion` / opcode 4）用の事前構築インデックス。
-/// `frequencies`（個人の変換履歴）および `context_frequencies`（手動アンカー＋fastText 拡張語彙）から
+/// `frequencies`（個人の変換履歴）および `context_frequencies`（文脈共起プリセット・手動登録語）から
 /// ロード・リロード時にメモリ上で自動構築される。
 #[derive(Debug, Default, Clone)]
 pub struct CompletionIndex {
@@ -197,52 +197,17 @@ impl FrequencyPredictor {
     /// seed ファイル（~/.ruskkserv-frequency.json）を初期化またはマージして保存する。
     /// force が true の場合はプリセットで完全上書きし、false の場合は既存データを保持したままマージする。
     pub fn init_seed(&mut self, force: bool) -> anyhow::Result<()> {
-        self.init_seed_with_fasttext(force, None)?;
-        Ok(())
-    }
-
-    /// seed ファイル（~/.ruskkserv-frequency.json）を初期化またはマージし、
-    /// `fasttext_opts` が指定されていれば fastText `.vec` による文脈共起拡張を適用して保存する。
-    pub fn init_seed_with_fasttext(
-        &mut self,
-        force: bool,
-        fasttext_opts: Option<&crate::fasttext::FastTextExpandOptions>,
-    ) -> anyhow::Result<Option<crate::fasttext::FastTextExpandStats>> {
         if force {
             let preset = Self::default_preset_data()?;
             self.frequencies = preset.frequencies;
             self.context_frequencies = preset.context_frequencies;
         } else {
             self.reload_raw_if_exists()?;
-            if fasttext_opts.is_some() {
-                // 個人の frequencies と手動アンカー（score >= MIN_ANCHOR_SCORE）を保持したまま、
-                // 過去の自動生成エントリ（score < MIN_ANCHOR_SCORE）を除去して最新設定で再生成する
-                self.prune_generated_context_entries();
-            }
             self.merge_default_presets_raw()?;
         }
-
-        let stats = if let Some(opts) = fasttext_opts {
-            Some(crate::fasttext::expand_context_with_fasttext(
-                &mut self.context_frequencies,
-                opts,
-            )?)
-        } else {
-            None
-        };
-
         self.save()?;
         self.expand_aliases();
-        Ok(stats)
-    }
-
-    /// context_frequencies から fastText 自動生成スコア（`MIN_ANCHOR_SCORE` 未満）を除去し、
-    /// 空になった文脈キーを削除する。手動アンカー（`>= MIN_ANCHOR_SCORE`）と `frequencies` は保持される。
-    pub(crate) fn prune_generated_context_entries(&mut self) {
-        self.context_frequencies.retain(|_, targets| {
-            targets.retain(|_, &mut score| score >= crate::fasttext::MIN_ANCHOR_SCORE);
-            !targets.is_empty()
-        });
+        Ok(())
     }
 
     /// macSKK などのユーザー辞書 (skk-jisyo.utf8) をパースし、
@@ -564,7 +529,7 @@ impl FrequencyPredictor {
         self.rebuild_completion_index();
     }
 
-    /// `frequencies` および `context_frequencies`（手動アンカー＋fastText 拡張語彙）から、
+    /// `frequencies` および `context_frequencies`（文脈共起プリセット・手動登録語）から、
     /// 見出し語補完（`Request::Completion` / opcode 4）用の高速インデックスを構築する。
     pub fn rebuild_completion_index(&mut self) {
         let mut midashi_scores: HashMap<String, u64> = HashMap::new();
@@ -632,7 +597,7 @@ impl FrequencyPredictor {
             let max_ctx_score = targets_map.values().copied().max().unwrap_or(0);
 
             if let Some(ref c_read) = ctx_reading {
-                // 手動アンカー (score >= 10) は 70 点、fastText 拡張語 (score 5..=9) は 60..=68 点
+                // スコア 10 の手動アンカーでは 70 点（基礎補完スコア）となる
                 let ctx_base = 50u64.saturating_add(max_ctx_score.min(20).saturating_mul(2));
                 let entry = midashi_scores.entry(c_read.clone()).or_insert(0);
                 *entry = (*entry).max(ctx_base);
@@ -685,7 +650,7 @@ impl FrequencyPredictor {
             }
         }
 
-        // 3. 同一ターゲットを共有する文脈名詞クラスタ間の連想（例: "病院" <-> "主治医" via "診る"、"木" -> "広葉樹" via "伐る"）
+        // 3. 同一ターゲットを共有する文脈名詞クラスタ間の連想（例: "病院" <-> "症状" via "診る"、"木" -> "森林" via "伐る"）
         const MAX_CLUSTER_MEMBERS: usize = 64;
         for members in target_clusters.values_mut() {
             if members.len() < 2 {
@@ -727,7 +692,7 @@ impl FrequencyPredictor {
     }
 
     /// 見出し語補完（`Request::Completion` / opcode 4）のバックエンド応答候補 `upstream_cands` に対し、
-    /// `frequencies`（個人頻度）および `context_frequencies`（手動アンカー＋fastText 拡張語彙・直前文脈連想）を用いて
+    /// `frequencies`（個人頻度）および `context_frequencies`（文脈共起プリセット・手動登録語・直前文脈連想）を用いて
     /// 重要見出し語の先頭注入（`yaskkserv2` の辞書順 64 件上限からの脱落救済）および優先ソートを行う。
     ///
     /// 補完インデックス内に `prefix` と前方一致する見出し語が 1 件も存在しない場合は `None` を返し、
@@ -943,10 +908,10 @@ fn is_completion_target_midashi(midashi: &str) -> bool {
 }
 
 /// 辞書ファイル読込の最大許容サイズ（128 MiB）。
-pub(crate) const MAX_DICT_FILE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_DICT_FILE_BYTES: u64 = 128 * 1024 * 1024;
 
 /// サイズ上限付きでファイルをバイト列として読み込む（巨大ファイルによる OOM 防止）。
-pub(crate) fn read_file_with_limit(path: &Path, max_bytes: u64) -> anyhow::Result<Vec<u8>> {
+fn read_file_with_limit(path: &Path, max_bytes: u64) -> anyhow::Result<Vec<u8>> {
     use std::io::Read;
 
     let file = fs::File::open(path)?;
@@ -986,7 +951,7 @@ fn is_hiragana_char(c: char) -> bool {
 /// 送り仮名付きの単語（末尾が平仮名で、かつ非平仮名の語幹を含む語、例: "切る", "確認する", "受け入れる"）から、
 /// SKK の送りあり変換で用いられる語幹エイリアス（平仮名の直前で切り出したプレフィックス、例: "切", "確認", "受け入れ", "受"）を抽出する。
 /// 純粋な漢字熟語やカタカナ語（例: "漁港", "時間", "包丁", "ヘリコプター"）からは一切プレフィックスを生成しない。
-pub(crate) fn okuri_stem_aliases(word: &str) -> Vec<&str> {
+fn okuri_stem_aliases(word: &str) -> Vec<&str> {
     let mut chars = word.chars();
     let Some(last_char) = chars.next_back() else {
         return Vec::new();
@@ -1422,7 +1387,7 @@ mod tests {
             10
         );
         // 手動作成アンカープリセット（751 キー / 849 ペア、送り仮名語幹展開後 783 キー）および主要同音グループが含まれ、
-        // fastText 自動生成スコア（< 10）が混入していないことを検証する
+        // スコア 10 未満の自動生成データが混入していないことを検証する
         assert_eq!(raw_saved.context_frequencies.len(), 751);
         assert_eq!(reloaded.context_frequencies.len(), 783);
         assert_eq!(
@@ -1773,109 +1738,6 @@ mod tests {
     }
 
     #[test]
-    fn test_init_seed_with_fasttext_preserves_existing_frequencies_and_merges() {
-        use std::io::Write;
-        use tempfile::NamedTempFile;
-
-        let mut vec_file = NamedTempFile::new().unwrap();
-        writeln!(vec_file, "6 4").unwrap();
-        writeln!(vec_file, "服 1.0 0.0 0.0 0.0").unwrap();
-        writeln!(vec_file, "シャツ 0.98 0.0 0.0 0.1").unwrap();
-        writeln!(vec_file, "カーディガン 0.95 0.0 0.0 0.2").unwrap();
-        writeln!(vec_file, "肉 0.0 1.0 0.0 0.0").unwrap();
-        writeln!(vec_file, "紙 0.0 0.98 0.0 0.1").unwrap();
-        writeln!(vec_file, "段ボール 0.0 0.94 0.0 0.2").unwrap();
-
-        let json_file = NamedTempFile::new().unwrap();
-        let mut predictor = FrequencyPredictor::new_unloaded(Some(json_file.path().to_path_buf()));
-        predictor.frequencies.insert("てすと".to_string(), {
-            let mut m = HashMap::new();
-            m.insert("テスト".to_string(), 5);
-            m
-        });
-        predictor.save().unwrap();
-
-        let opts = crate::fasttext::FastTextExpandOptions {
-            vec_path: vec_file.path().to_path_buf(),
-            dict_path: None,
-            min_similarity: 0.58,
-            min_margin: 0.04,
-            max_per_target: 20,
-            include_non_competing: false,
-        };
-
-        let stats = predictor
-            .init_seed_with_fasttext(false, Some(&opts))
-            .unwrap()
-            .expect("expected stats");
-        assert!(stats.added_pairs >= 2);
-
-        // 既存の frequencies が維持されていること
-        assert_eq!(
-            predictor.frequencies.get("てすと").and_then(|m| m.get("テスト")).copied(),
-            Some(5)
-        );
-        // fastText で拡張されたペアと語幹エイリアス（「着る」->「着」）が効くこと
-        let ranked = predictor.rank_candidates(
-            &["カーディガン".to_string()],
-            "きr",
-            &["切".to_string(), "着".to_string(), "伐".to_string()],
-        );
-        assert_eq!(ranked[0], "着");
-
-        let ranked_cut = predictor.rank_candidates(
-            &["段ボール".to_string()],
-            "きr",
-            &["着".to_string(), "切".to_string(), "伐".to_string()],
-        );
-        assert_eq!(ranked_cut[0], "切");
-
-        // 2回目実行時: 古い自動生成スコア (< 10) を掃除しつつ、frequencies と手動アンカー (>= 10) は保持されること
-        let mut vec_file2 = NamedTempFile::new().unwrap();
-        writeln!(vec_file2, "4 4").unwrap();
-        writeln!(vec_file2, "服 1.0 0.0 0.0 0.0").unwrap();
-        writeln!(vec_file2, "シャツ 0.98 0.0 0.0 0.1").unwrap();
-        writeln!(vec_file2, "肉 0.0 1.0 0.0 0.0").unwrap();
-        writeln!(vec_file2, "紙 0.0 0.98 0.0 0.1").unwrap();
-        // 手動アンカーを追加
-        let mut reload_pred = FrequencyPredictor::new_unloaded(Some(json_file.path().to_path_buf()));
-        reload_pred.reload_raw_if_exists().unwrap();
-        reload_pred
-            .context_frequencies
-            .entry("手動語".to_string())
-            .or_default()
-            .insert("着る".to_string(), 10);
-        reload_pred.save().unwrap();
-
-        let opts2 = crate::fasttext::FastTextExpandOptions {
-            vec_path: vec_file2.path().to_path_buf(),
-            dict_path: None,
-            min_similarity: 0.58,
-            min_margin: 0.04,
-            max_per_target: 20,
-            include_non_competing: false,
-        };
-        reload_pred.init_seed_with_fasttext(false, Some(&opts2)).unwrap();
-        // frequencies は保持
-        assert_eq!(
-            reload_pred.frequencies.get("てすと").and_then(|m| m.get("テスト")).copied(),
-            Some(5)
-        );
-        // 手動アンカー (score == 10) は保持
-        assert_eq!(
-            reload_pred
-                .context_frequencies
-                .get("手動語")
-                .and_then(|m| m.get("着る"))
-                .copied(),
-            Some(10)
-        );
-        // 今回の .vec から消えた旧自動生成エントリ (カーディガン / 段ボール, score < 10) は掃除されていること
-        assert!(!reload_pred.context_frequencies.contains_key("カーディガン"));
-        assert!(!reload_pred.context_frequencies.contains_key("段ボール"));
-    }
-
-    #[test]
     fn test_read_file_with_limit_rejects_oversized_file() {
         use std::io::Write;
         use tempfile::NamedTempFile;
@@ -1911,7 +1773,7 @@ mod tests {
     }
 
     #[test]
-    fn test_completion_index_and_ranking_with_fasttext_and_frequencies() {
+    fn test_completion_index_and_ranking_with_frequencies_and_context() {
         let mut predictor = FrequencyPredictor::new(None);
         // 1. 個人頻度 (frequencies) の登録
         predictor.frequencies.insert("かいしゃ".to_string(), {
@@ -1925,14 +1787,14 @@ mod tests {
             m
         });
 
-        // 2. 文脈共起 (context_frequencies): 手動アンカー (10) + fastText 生成スコア (6)
+        // 2. 文脈共起 (context_frequencies): 手動プリセット (10)
         for (ctx, target, sc) in [
             ("病院", "診る", 10u64),
-            ("主治医", "診る", 6),
+            ("症状", "診る", 10),
             ("木", "伐る", 10),
-            ("広葉樹", "伐る", 6),
-            ("主題歌", "歌う", 6),
-            ("リポート", "書く", 6),
+            ("森林", "伐る", 10),
+            ("小説", "書く", 10),
+            ("レポート", "書く", 10),
             ("確認する", "事項", 10),
         ] {
             predictor
@@ -1951,47 +1813,46 @@ mod tests {
         assert_eq!(comp_kai[0], "かいしゃ");
         assert!(comp_kai.contains(&"かいあおやぎえき"));
 
-        // (b) 純カナの fastText 語「リポート」(りぽーと) も先頭に昇格すること
-        let upstream_ripo = ["りぽー", "りぽーたー", "りぽーと"];
-        let comp_ripo = predictor
-            .complete_and_rank_midashi(&[] as &[&str], "りぽー", &upstream_ripo, true)
-            .expect("should rank ripo completions");
-        assert_eq!(comp_ripo[0], "りぽーと");
+        // (b) 純カナの文脈語「レポート」(れぽーと) も先頭に昇格すること
+        let upstream_repo = ["れぽー", "れぽーたー", "れぽーと"];
+        let comp_repo = predictor
+            .complete_and_rank_midashi(&[] as &[&str], "れぽー", &upstream_repo, true)
+            .expect("should rank repo completions");
+        assert_eq!(comp_repo[0], "れぽーと");
 
         #[cfg(target_os = "macos")]
         {
-            // (c) yaskkserv2 で 64 位に埋もれていた fastText 拡張語「こうようじゅ」(広葉樹) が 1 位に昇格すること
-            let upstream_kouyou = [
-                "こうよう",
-                "こうよう>",
-                "こうようあおやぎ",
-                "こうよういん",
-                "こうようじゅ",
+            // (c) yaskkserv2 で下位に埋もれていた文脈語「しんりん」(森林) が 1 位に昇格すること
+            let upstream_shinri = [
+                "しんり",
+                "しんり>",
+                "しんりがく",
+                "しんりん",
             ];
-            let comp_kouyou = predictor
-                .complete_and_rank_midashi(&[] as &[&str], "こうよう", &upstream_kouyou, true)
-                .expect("should rank kouyou completions");
-            assert_eq!(comp_kouyou[0], "こうようじゅ");
+            let comp_shinri = predictor
+                .complete_and_rank_midashi(&[] as &[&str], "しんり", &upstream_shinri, true)
+                .expect("should rank shinri completions");
+            assert_eq!(comp_shinri[0], "しんりん");
 
-            // (d) 直前文脈が「病院」（または「診る」「診」）のとき、2文字プレフィックス「しゅ」で
-            //     同一「診る」クラスタの「しゅじい」(主治医) が無関係な「しゅだいか」(主題歌) を抑えて第1候補になること
-            let upstream_shu = ["しゅ", "しゅー", "しゅだいか", "しゅじい"];
-            let comp_shu_medical = predictor
-                .complete_and_rank_midashi(&["病院"], "しゅ", &upstream_shu, true)
-                .expect("should rank shu with medical context");
-            assert_eq!(comp_shu_medical[0], "しゅじい");
+            // (d) 直前文脈が「病院」（または「診る」「診」）のとき、2文字プレフィックス「しょ」で
+            //     同一「診る」クラスタの「しょうじょう」(症状) が無関係な「しょうせつ」(小説) を抑えて第1候補になること
+            let upstream_sho = ["しょ", "しょー", "しょうせつ", "しょうじょう"];
+            let comp_sho_medical = predictor
+                .complete_and_rank_midashi(&["病院"], "しょ", &upstream_sho, true)
+                .expect("should rank sho with medical context");
+            assert_eq!(comp_sho_medical[0], "しょうじょう");
 
-            let comp_shu_verb = predictor
-                .complete_and_rank_midashi(&["診"], "しゅ", &upstream_shu, true)
-                .expect("should rank shu with verb stem context");
-            assert_eq!(comp_shu_verb[0], "しゅじい");
+            let comp_sho_verb = predictor
+                .complete_and_rank_midashi(&["診"], "しょ", &upstream_sho, true)
+                .expect("should rank sho with verb stem context");
+            assert_eq!(comp_sho_verb[0], "しょうじょう");
 
-            // (d2) 1文字文脈語「木」からも同一「伐る」クラスタの「こうようじゅ」(広葉樹) が文脈昇格すること
-            let upstream_kou = ["こう", "こうぎ", "こうか"];
-            let comp_kou_tree = predictor
-                .complete_and_rank_midashi(&["木"], "こう", &upstream_kou, true)
-                .expect("should inject kouyouju from single-char tree context");
-            assert_eq!(comp_kou_tree[0], "こうようじゅ");
+            // (d2) 1文字文脈語「木」からも同一「伐る」クラスタの「しんりん」(森林) が文脈昇格すること
+            let upstream_shin = ["しん", "しんぎ", "しんか"];
+            let comp_shin_tree = predictor
+                .complete_and_rank_midashi(&["木"], "しん", &upstream_shin, true)
+                .expect("should inject shinrin from single-char tree context");
+            assert_eq!(comp_shin_tree[0], "しんりん");
 
             // (e) 順方向連想: 直前文脈「確認」（「確認する」の語幹）のとき、「じ」の補完で「じこう」(事項) が第1候補になること
             let upstream_ji = ["じ", "じー", "じあ"];

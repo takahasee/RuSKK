@@ -115,24 +115,6 @@ pub enum Command {
         /// Overwrite completely with presets instead of merging with existing data
         #[arg(long, short)]
         force: bool,
-        /// fastText .vec file path to automatically expand context co-occurrence pairs
-        #[arg(long)]
-        fasttext: Option<std::path::PathBuf>,
-        /// Optional SKK dictionary path (UTF-8 / EUC-JP) used to filter valid words and homophone groups
-        #[arg(long)]
-        dict: Option<std::path::PathBuf>,
-        /// Minimum cosine similarity threshold for fastText expansion
-        #[arg(long, default_value_t = 0.58)]
-        min_similarity: f32,
-        /// Minimum margin between top homophone targets for fastText expansion
-        #[arg(long, default_value_t = 0.04)]
-        min_margin: f32,
-        /// Maximum number of new context words added per target candidate
-        #[arg(long, default_value_t = 50)]
-        max_per_target: usize,
-        /// Also expand non-competing single-target entries (by default only homophone competing groups are expanded)
-        #[arg(long, default_value_t = false)]
-        include_non_competing: bool,
         /// Output seed JSON path (defaults to ~/.ruskkserv-frequency.json)
         #[arg(long, short)]
         output: Option<std::path::PathBuf>,
@@ -378,22 +360,10 @@ mod tests {
         match minimal.command {
             Some(Command::InitSeed {
                 force,
-                fasttext,
-                dict,
-                min_similarity,
-                min_margin,
-                max_per_target,
-                include_non_competing,
                 output,
                 send_reload,
             }) => {
                 assert!(!force);
-                assert!(fasttext.is_none());
-                assert!(dict.is_none());
-                assert!((min_similarity - 0.58).abs() < f32::EPSILON);
-                assert!((min_margin - 0.04).abs() < f32::EPSILON);
-                assert_eq!(max_per_target, 50);
-                assert!(!include_non_competing);
                 assert!(output.is_none());
                 assert!(!send_reload);
             }
@@ -404,17 +374,6 @@ mod tests {
             "ruskkserv",
             "init-seed",
             "--force",
-            "--fasttext",
-            "/tmp/cc.ja.300.vec",
-            "--dict",
-            "/tmp/SKK-JISYO.L",
-            "--min-similarity",
-            "0.62",
-            "--min-margin",
-            "0.06",
-            "--max-per-target",
-            "30",
-            "--include-non-competing",
             "--output",
             "/tmp/out.json",
             "--send-reload",
@@ -423,32 +382,19 @@ mod tests {
         match full.command {
             Some(Command::InitSeed {
                 force,
-                fasttext,
-                dict,
-                min_similarity,
-                min_margin,
-                max_per_target,
-                include_non_competing,
                 output,
                 send_reload,
             }) => {
                 assert!(force);
-                assert_eq!(
-                    fasttext.as_deref(),
-                    Some(std::path::Path::new("/tmp/cc.ja.300.vec"))
-                );
-                assert_eq!(
-                    dict.as_deref(),
-                    Some(std::path::Path::new("/tmp/SKK-JISYO.L"))
-                );
-                assert!((min_similarity - 0.62).abs() < 1e-6);
-                assert!((min_margin - 0.06).abs() < 1e-6);
-                assert_eq!(max_per_target, 30);
-                assert!(include_non_competing);
                 assert_eq!(output.as_deref(), Some(std::path::Path::new("/tmp/out.json")));
                 assert!(send_reload);
             }
             _ => panic!("expected InitSeed command"),
         }
+
+        assert!(
+            Args::try_parse_from(["ruskkserv", "init-seed", "--fasttext", "/tmp/cc.ja.300.vec"])
+                .is_err()
+        );
     }
 }

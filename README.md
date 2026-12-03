@@ -53,7 +53,7 @@ macSKK  →  RuSKKserv (:1178, UTF-8)  →  yaskkserv2 (:1179, デフォルト�
 ### 1. ビルド & テスト
 ```sh
 cargo build --release  # ./target/release/ruskkserv
-cargo test             # 全 111 件のユニット・結合テスト合格を確認
+cargo test             # 全 98 件のユニット・結合テスト合格を確認
 ```
 
 ### 2. LaunchAgent による常駐運用
@@ -106,7 +106,7 @@ RuSKKserv は、以下の独立したレイヤーが役割分担して連携す�
 
 ```text
 macSKK (入力) ─┬─ [opcode 4 (補完)] ─→ 通常見出し: 参照順（デフォルト yaskkserv2 先 → azooKey）で照会
-               │                      ＋ 個人頻度・文脈共起 (fastText 拡張語・クラスタ連想) で見出し注入 & 優先ソート
+               │                      ＋ 個人頻度・文脈共起（共起プリセット・クラスタ連想）で見出し注入 & 優先ソート
                │                      接頭語・接尾語 (`4>せ` 等): yaskkserv2 (SKK辞書) 直接照会
                │
                └─ [opcode 1 (変換)] ─┬─ 接頭語 (`さい>`)・接尾語 (`>せい`, `>わたs`): yaskkserv2 先 → azooKey
@@ -165,9 +165,9 @@ macOS のシステム国語辞典（大辞林等）に項目が存在する単�
 タイピング中に macSKK から送信される補完要求（opcode 4）も設定された参照順（デフォルト `yaskkserv2` 先 → 200ms 超過・ミス時 `azoo-key-skkserv`、`4>せ` 等の接頭語・接尾語補完は `yaskkserv2` 直接照会）に従って照会したうえで、メモリ上の補完インデックス（`CompletionIndex`）によって強化・並び替えて高速返却します。
 
 * **`yaskkserv2` の辞書順 64 件上限からの脱落救済と優先昇格**:
-  `frequencies`（ユーザー辞書履歴）および `context_frequencies`（手動アンカー＋fastText 拡張語彙）に登場する送りなし単語の平仮名見出し語をロード時に索引化し、五十音順先頭 64 件から漏れやすい実用見出し語（`かいしゃ`, `こんかい`, `しんせき` 等）や下位に埋もれやすい複合語（`こうようじゅ`, `しゅじい`, `ぎんめだる` 等）を先頭へ注入・昇格させます。
+  `frequencies`（ユーザー辞書履歴）および `context_frequencies`（文脈共起プリセット・手動登録語）に登場する送りなし単語の平仮名見出し語をロード時に索引化し、五十音順先頭 64 件から漏れやすい実用見出し語（`かいしゃ`, `こんかい`, `しんせき` 等）や下位に埋もれやすい複合語（`しんりん`, `れぽーと` 等）を先頭へ注入・昇格させます。
 * **直前確定文脈に基づくクラスタ連想補完**:
-  直前に確定した単語（例: 「病院」「診る」「木」「確認」等）を読み取り専用で参照し（保留中文脈は一切変更・汚染しません）、順方向・逆方向および同一ターゲット動詞を共有する意味クラスタの見出し語（例: 「病院」確定後の `4しゅ ` → `しゅじい`）を最優先で補完候補の先頭へ引き上げます。
+  直前に確定した単語（例: 「病院」「診る」「木」「確認」等）を読み取り専用で参照し（保留中文脈は一切変更・汚染しません）、順方向・逆方向および同一ターゲット動詞を共有する意味クラスタの見出し語（例: 「病院」確定後の `4しょ ` → `しょうじょう`）を最優先で補完候補の先頭へ引き上げます。
 
 ### ⑤ パフォーマンス・ハードウェア最適化 & セキュリティ対策
 
@@ -207,15 +207,11 @@ ruskkserv init-seed
 # 既存の個人頻度データを保持したままマージし、稼働中プロセスに即座に反映
 ruskkserv init-seed --send-reload
 
-# 各自で別途取得した fastText ベクトル (.vec) や SKK 辞書からローカル環境の共起語彙をさらに自動拡張する場合（任意）
-# （既定値: --min-similarity 0.58 --min-margin 0.04 --max-per-target 50）
-ruskkserv init-seed --fasttext cc.ja.300.vec --dict SKK-JISYO.L --min-similarity 0.52 --max-per-target 12 --send-reload
-
 # 完全にプリセットの初期状態に戻す場合
 ruskkserv init-seed --force
 ```
 
-> **Note (外部データのライセンスについて)**: 本リポジトリに同梱している `data/default-seed.json` は手動作成アンカーのみ（MIT License）で構成されており、外部の学習済みモデルや辞書データに由来するエントリは含みません。`--fasttext` や `--dict` オプションを用いて各自ローカル環境で拡張する場合、代表的な外部データのうち fastText の学習済み日本語モデル（`cc.ja.300.vec` 等）は **CC BY-SA 3.0**、`SKK-JISYO.L` は **GNU GPL v2 or later** で配布されています。手元の個人利用に加えて、これら外部データから拡張した seed ファイルを第三者へ再配布・公開する場合は、各配布元のライセンス条件に従ってください。
+> **Note**: 本リポジトリに同梱している `data/default-seed.json` は手動作成アンカーのみ（MIT License）で構成されており、外部の学習済みモデルや辞書データに由来するエントリは含みません。
 
 ### SIGHUP によるホットリロード
 RuSKKserv プロセスは `SIGHUP` を受信すると、接続を切断することなく最新の `~/.ruskkserv-frequency.json` をメモリ上へ即座に再読み込みします。
@@ -321,16 +317,10 @@ Subcommand: init-seed
 Usage: ruskkserv init-seed [OPTIONS]
 
 Options:
-  -f, --force                            Overwrite completely with presets instead of merging with existing data
-      --fasttext <FASTTEXT>              fastText .vec file path to automatically expand context co-occurrence pairs
-      --dict <DICT>                      Optional SKK dictionary path (UTF-8 / EUC-JP) used to filter valid words and homophone groups
-      --min-similarity <MIN_SIMILARITY>  Minimum cosine similarity threshold for fastText expansion [default: 0.58]
-      --min-margin <MIN_MARGIN>          Minimum margin between top homophone targets for fastText expansion [default: 0.04]
-      --max-per-target <MAX_PER_TARGET>  Maximum number of new context words added per target candidate [default: 50]
-      --include-non-competing            Also expand non-competing single-target entries (by default only homophone competing groups are expanded)
-  -o, --output <OUTPUT>                  Output seed JSON path (defaults to ~/.ruskkserv-frequency.json)
-      --send-reload                      Send SIGHUP to running ruskkserv process after updating the seed file
-  -h, --help                             Print help
+  -f, --force            Overwrite completely with presets instead of merging with existing data
+  -o, --output <OUTPUT>  Output seed JSON path (defaults to ~/.ruskkserv-frequency.json)
+      --send-reload      Send SIGHUP to running ruskkserv process after updating the seed file
+  -h, --help             Print help
 ```
 
 ---
@@ -343,7 +333,7 @@ Options:
 | `1` | 変換照会 | 接頭語・接尾語は `yaskkserv2` 先 → `azooKey` / 通常変換は設定された参照順（既定 `yaskkserv2` 先 → ミス時 `azooKey`・送りあり復元）→ 角括弧展開 & Strict Okuri 重複除外 & 文脈・頻度・システム辞書整列 |
 | `2` | バージョン | `ruskkserv/<VERSION> ` を返却 |
 | `3` | ホスト情報 | `ruskkserv/<LISTEN>: ` を返却 |
-| `4` | 補完照会 | 接頭語・接尾語補完は `yaskkserv2` 直接 / 通常補完は参照順（既定 `yaskkserv2` 先 → ミス時 `azooKey`）へ照会し、`frequencies`・`context_frequencies`（fastText 拡張語・直前文脈クラスタ連想）で見出し候補を先頭注入・優先整列して返却（文脈保留には影響しない） |
+| `4` | 補完照会 | 接頭語・接尾語補完は `yaskkserv2` 直接 / 通常補完は参照順（既定 `yaskkserv2` 先 → ミス時 `azooKey`）へ照会し、`frequencies`・`context_frequencies`（文脈共起プリセット・手動登録語・直前文脈クラスタ連想）で見出し候補を先頭注入・優先整列して返却（文脈保留には影響しない） |
 
 ---
 
@@ -362,8 +352,7 @@ Options:
 - **macOS 標準フレームワーク（`CoreServices` / `CoreFoundation`）** は、動的リンクにより `DictionaryServices` API（`DCSCopyTextDefinition`）による辞書見出し語の有無判定および `CFStringTokenizer` / `CFStringTransform` による補完用の読み推定のみを行い、辞書本文データの保存・複製・再配布は行いません。
 
 ### 外部データ・生成辞書ファイルのライセンス
-`ruskkserv init-seed --fasttext` / `--dict` やローカルの辞書統合で使用する外部データ（リポジトリ非同梱）には、各配布元のライセンスが適用されます。個人利用の範囲を超えて、これら外部データから生成・拡張した seed ファイル（`~/.ruskkserv-frequency.json`）や辞書ファイルを第三者へ再配布する場合は、各配布元のライセンス条件に従ってください。
+ローカルの辞書統合で使用する外部辞書データ（リポジトリ非同梱）には、各配布元のライセンスが適用されます。個人利用の範囲を超えて、これら外部データから生成・加工した辞書ファイルや seed ファイル（`~/.ruskkserv-frequency.json`）を第三者へ再配布する場合は、各配布元のライセンス条件に従ってください。
 
-- 例: fastText 日本語モデル（`cc.ja.300.vec` 等）: **CC BY-SA 3.0**
 - 例: `SKK-JISYO.L` およびそこから抽出した `SKK-JISYO.affix.utf8`: **GNU GPL v2 or later**
 - 例: NEologd（Apache-2.0）、Wikipedia 由来辞書（CC BY-SA 3.0 / 4.0）等の各種追加辞書: 各配布元ライセンス
