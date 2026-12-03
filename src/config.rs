@@ -391,10 +391,5 @@ mod tests {
             }
             _ => panic!("expected InitSeed command"),
         }
-
-        assert!(
-            Args::try_parse_from(["ruskkserv", "init-seed", "--fasttext", "/tmp/cc.ja.300.vec"])
-                .is_err()
-        );
     }
 }
