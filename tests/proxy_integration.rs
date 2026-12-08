@@ -3840,3 +3840,180 @@ async fn test_proxy_lookup_cache_coalesces_non_matching_context_entries() {
     proxy_handle.abort();
     yaskk_handle.abort();
 }
+
+#[tokio::test]
+async fn test_proxy_morphological_context_and_completion_okuri_caches() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let comp_count = Arc::new(AtomicUsize::new(0));
+    let comp_count_srv = Arc::clone(&comp_count);
+    let probe_count = Arc::new(AtomicUsize::new(0));
+    let probe_count_srv = Arc::clone(&probe_count);
+    let kir_count = Arc::new(AtomicUsize::new(0));
+    let kir_count_srv = Arc::clone(&kir_count);
+
+    let yaskk_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let yaskk_addr = yaskk_listener.local_addr().unwrap();
+
+    let yaskk_handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = yaskk_listener.accept().await {
+            let comp_c = Arc::clone(&comp_count_srv);
+            let probe_c = Arc::clone(&probe_count_srv);
+            let kir_c = Arc::clone(&kir_count_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                while let Ok(n) = stream.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let req = &buf[..n];
+                    if req.starts_with("1とりむねにく ".as_bytes()) {
+                        let _ = stream.write_all("1/鶏むね肉/\n".as_bytes()).await;
+                    } else if req.starts_with("1にく ".as_bytes()) {
+                        let _ = stream.write_all("1/肉/\n".as_bytes()).await;
+                    } else if req.starts_with("1ひにく ".as_bytes()) {
+                        let _ = stream.write_all("1/皮肉/\n".as_bytes()).await;
+                    } else if req.starts_with("1きr ".as_bytes()) {
+                        kir_c.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.write_all("1/着/切/伐/\n".as_bytes()).await;
+                    } else if req.starts_with("4かい ".as_bytes()) {
+                        comp_c.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.write_all("1/かい/かいぎ/\n".as_bytes()).await;
+                    } else if req.starts_with("1おおもり ".as_bytes()) {
+                        let _ = stream.write_all("1/大盛り/大森/\n".as_bytes()).await;
+                    } else if req.starts_with("1おおもr ".as_bytes()) {
+                        probe_c.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.write_all("1/大盛/\n".as_bytes()).await;
+                    } else {
+                        let _ = stream.write_all(b"4\n").await;
+                    }
+                }
+            });
+        }
+    });
+
+    let mut predictor = FrequencyPredictor::new(None);
+    predictor.context_frequencies.insert("肉".to_string(), {
+        let mut m = HashMap::new();
+        m.insert("切る".to_string(), 10);
+        m
+    });
+    predictor.frequencies.insert("かいしゃ".to_string(), {
+        let mut m = HashMap::new();
+        m.insert("会社".to_string(), 5);
+        m
+    });
+    predictor.expand_aliases();
+    let shared_predictor: SharedPredictor = Arc::new(RwLock::new(predictor));
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    drop(proxy_listener);
+
+    let proxy = Proxy {
+        listen: proxy_addr.to_string(),
+        azookey: Backend::new(
+            "mock-azookey-down",
+            "127.0.0.1:1".parse().unwrap(),
+            UpstreamEncoding::Utf8,
+            Duration::from_millis(20),
+        ),
+        yaskkserv2: Backend::new(
+            "mock-yaskkserv2",
+            yaskk_addr,
+            UpstreamEncoding::Utf8,
+            Duration::from_millis(500),
+        ),
+        backend_order: BackendOrder::Yaskkserv2First,
+        predictor: shared_predictor,
+        lookup_cache: Default::default(),
+        okuri_expansion: false,
+        context_ranking: true,
+        annotation_priority: false,
+    };
+
+    let proxy_handle = tokio::spawn(async move {
+        let _ = proxy.run().await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    let mut buf = [0u8; 512];
+
+    // 1. 補完キャッシュの検証: 同一プレフィックス 2 回目はバックエンド照会せず即答すること
+    client.write_all("4かい \n".as_bytes()).await.unwrap();
+    let n = client.read(&mut buf).await.unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&buf[..n]),
+        "1/かいしゃ/かい/かいぎ/\n"
+    );
+    assert_eq!(comp_count.load(Ordering::SeqCst), 1);
+
+    client.write_all("4かい \n".as_bytes()).await.unwrap();
+    let n = client.read(&mut buf).await.unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&buf[..n]),
+        "1/かいしゃ/かい/かいぎ/\n"
+    );
+    assert_eq!(comp_count.load(Ordering::SeqCst), 1);
+
+    // 2. Strict Okuri プローブキャッシュの検証: 文脈が変わっても `1おおもr ` プローブは 1 回のみ実行されること
+    client.write_all("1おおもり \n".as_bytes()).await.unwrap();
+    let n = client.read(&mut buf).await.unwrap();
+    assert_eq!(String::from_utf8_lossy(&buf[..n]), "1/大森/\n");
+    assert_eq!(probe_count.load(Ordering::SeqCst), 1);
+
+    #[cfg(target_os = "macos")]
+    {
+        // 3. 形態素解析による複合語文脈ソートと正規化キャッシュ集約:
+        //    「鶏むね肉」確定後 -> 主辞「肉」に正規化されて「切」が第1候補になり、
+        //    その後に単体「肉」確定後の `1きr ` は `(Some("肉"), "きr")` キャッシュヒットでバックエンド照会が増えないこと
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        client.write_all("1とりむねにく \n".as_bytes()).await.unwrap();
+        let n = client.read(&mut buf).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&buf[..n]), "1/鶏むね肉/\n");
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        client.write_all("1きr \n".as_bytes()).await.unwrap();
+        let n = client.read(&mut buf).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&buf[..n]), "1/切/着/伐/\n");
+        assert_eq!(kir_count.load(Ordering::SeqCst), 1);
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        client.write_all("1にく \n".as_bytes()).await.unwrap();
+        let n = client.read(&mut buf).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&buf[..n]), "1/肉/\n");
+
+        // 「肉」確定後に `1おおもり ` を変換（別文脈）-> プローブキャッシュにより probe_count は 1 のまま
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        client.write_all("1おおもり \n".as_bytes()).await.unwrap();
+        let n = client.read(&mut buf).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&buf[..n]), "1/大森/\n");
+        assert_eq!(probe_count.load(Ordering::SeqCst), 1);
+
+        // 再度「肉」確定後に `1きr ` -> 先ほどの「鶏むね肉」時に格納された `(Some("肉"), "きr")` がヒットし kir_count は 1 のまま
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        client.write_all("1にく \n".as_bytes()).await.unwrap();
+        let _ = client.read(&mut buf).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        client.write_all("1きr \n".as_bytes()).await.unwrap();
+        let n = client.read(&mut buf).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&buf[..n]), "1/切/着/伐/\n");
+        assert_eq!(kir_count.load(Ordering::SeqCst), 1);
+
+        // 4. 単一形態素「皮肉」では「肉」へ誤爆せず元の順序「着/切/伐」が返ること
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        client.write_all("1ひにく \n".as_bytes()).await.unwrap();
+        let n = client.read(&mut buf).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&buf[..n]), "1/皮肉/\n");
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        client.write_all("1きr \n".as_bytes()).await.unwrap();
+        let n = client.read(&mut buf).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&buf[..n]), "1/着/切/伐/\n");
+    }
+
+    drop(client);
+    proxy_handle.abort();
+    yaskk_handle.abort();
+}

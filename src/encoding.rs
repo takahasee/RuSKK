@@ -1,6 +1,6 @@
+use crate::cache::{FxBuildHasher, FxHashSet};
 use encoding_rs::EUC_JP;
 use std::borrow::Cow;
-use std::collections::HashSet;
 
 /// UTF-8 として解釈した文字列が、実際には EUC-JP の 2 バイト漢字（第 1 バイト `0xC2..=0xDF`, 第 2 バイト `0xA1..=0xBF`:
 /// 例: 「的」`0xC5 0xAA`, 「中」`0xC3 0xBE`, 「比」`0xC8 0xBE` 等）が 2 バイト UTF-8（`U+0080..=U+07FF` のラテン拡張文字等）に
@@ -276,10 +276,10 @@ pub fn parse_candidates_unpacked_borrowed(response: &[u8]) -> Vec<&str> {
     }
 }
 
-/// 16 件までは軽量な線形探索、16 件超で `HashSet` を遅延構築して重複排除を行うヘルパー。
+/// 16 件までは軽量な線形探索、16 件超で `FxHashSet` を遅延構築して重複排除を行うヘルパー。
 pub(crate) fn push_unique_str<'a>(
     cands: &mut Vec<&'a str>,
-    seen: &mut Option<HashSet<&'a str>>,
+    seen: &mut Option<FxHashSet<&'a str>>,
     item: &'a str,
 ) {
     if item.is_empty() {
@@ -295,7 +295,7 @@ pub(crate) fn push_unique_str<'a>(
         return;
     }
     if cands.len() >= 16 {
-        let mut set = HashSet::with_capacity(cands.len() * 2);
+        let mut set = FxHashSet::with_capacity_and_hasher(cands.len() * 2, FxBuildHasher::default());
         for &existing in cands.iter() {
             set.insert(existing);
         }

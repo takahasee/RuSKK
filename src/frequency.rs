@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -6,17 +6,19 @@ use std::sync::{Arc, RwLock};
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
+use crate::cache::{FxBuildHasher, FxHashMap, FxHashSet};
+
 /// 見出し語補完（`Request::Completion` / opcode 4）用の事前構築インデックス。
 /// `frequencies`（個人の変換履歴）および `context_frequencies`（文脈共起プリセット・手動登録語）から
 /// ロード・リロード時にメモリ上で自動構築される。
 #[derive(Debug, Default, Clone)]
 pub struct CompletionIndex {
     /// 送りなし見出し語（平仮名） → 基礎優先スコア
-    pub midashi_scores: HashMap<String, u64>,
+    pub midashi_scores: FxHashMap<String, u64>,
     /// `midashi_scores` のキーを UTF-8 辞書順でソートした前方一致二分探索用リスト
     pub sorted_midashi: Vec<String>,
     /// 直前確定文脈語（表記・用言・語幹） → (関連見出し語 → 文脈共起ボーナス)
-    pub context_to_midashi: HashMap<String, HashMap<String, u64>>,
+    pub context_to_midashi: FxHashMap<String, FxHashMap<String, u64>>,
 }
 
 /// 読み取り専用の頻度・文脈データに基づいて候補を並び替える。
@@ -270,10 +272,95 @@ impl FrequencyPredictor {
         Ok(())
     }
 
+    /// 指定した直前確定単語 `ctx` に対して有効な文脈共起ルールが存在する場合、
+    /// マッチした正規化文脈キー（完全一致 $O(1)$、または形態素解析による右主辞キー）を返す。
+    /// 例: `"服"` -> `Some("服")`, `"鶏むね肉"` -> `Some("肉")`, `"腕時計"` -> `Some("時計")`, `"皮肉"` -> `None`
+    pub fn resolve_context_key<'a>(&'a self, ctx: &str) -> Option<&'a str> {
+        if self.context_frequencies.is_empty() || ctx.is_empty() {
+            return None;
+        }
+        if let Some((k, m)) = self.context_frequencies.get_key_value(ctx)
+            && !m.is_empty()
+        {
+            return Some(k.as_str());
+        }
+        for fb in crate::system_dict::morphological_context_fallbacks(ctx).iter() {
+            if let Some((k, m)) = self.context_frequencies.get_key_value(fb.as_ref())
+                && !m.is_empty()
+            {
+                return Some(k.as_str());
+            }
+        }
+        None
+    }
+
     /// context_frequencies から文脈マップを取得する（空マップは None として扱う）。
-    /// expand_aliases() によりロード時にエイリアスが展開済みのため、O(1) の HashMap::get のみで完結する。
+    /// 完全一致を $O(1)$ で最優先し、未登録の複合語・助詞付きフレーズの場合は形態素解析の右主辞へフォールバックする。
     fn get_context_map<'a>(&'a self, ctx: &str) -> Option<&'a HashMap<String, u64>> {
-        self.context_frequencies.get(ctx).filter(|m| !m.is_empty())
+        if self.context_frequencies.is_empty() || ctx.is_empty() {
+            return None;
+        }
+        if let Some(m) = self.context_frequencies.get(ctx).filter(|m| !m.is_empty()) {
+            return Some(m);
+        }
+        for fb in crate::system_dict::morphological_context_fallbacks(ctx).iter() {
+            if let Some(m) = self
+                .context_frequencies
+                .get(fb.as_ref())
+                .filter(|m| !m.is_empty())
+            {
+                return Some(m);
+            }
+        }
+        None
+    }
+
+    /// 見出し語補完（opcode 4）向けに、直前確定単語 `ctx` に対応する正規化補完文脈キーを解決する。
+    pub fn resolve_completion_context_key<'a>(&'a self, ctx: &str) -> Option<&'a str> {
+        if self.completion_index.context_to_midashi.is_empty() || ctx.is_empty() {
+            return None;
+        }
+        if let Some((k, m)) = self.completion_index.context_to_midashi.get_key_value(ctx)
+            && !m.is_empty()
+        {
+            return Some(k.as_str());
+        }
+        for fb in crate::system_dict::morphological_context_fallbacks(ctx).iter() {
+            if let Some((k, m)) = self
+                .completion_index
+                .context_to_midashi
+                .get_key_value(fb.as_ref())
+                && !m.is_empty()
+            {
+                return Some(k.as_str());
+            }
+        }
+        None
+    }
+
+    fn get_completion_context_map<'a>(&'a self, ctx: &str) -> Option<&'a FxHashMap<String, u64>> {
+        if self.completion_index.context_to_midashi.is_empty() || ctx.is_empty() {
+            return None;
+        }
+        if let Some(m) = self
+            .completion_index
+            .context_to_midashi
+            .get(ctx)
+            .filter(|m| !m.is_empty())
+        {
+            return Some(m);
+        }
+        for fb in crate::system_dict::morphological_context_fallbacks(ctx).iter() {
+            if let Some(m) = self
+                .completion_index
+                .context_to_midashi
+                .get(fb.as_ref())
+                .filter(|m| !m.is_empty())
+            {
+                return Some(m);
+            }
+        }
+        None
     }
 
     /// 指定した直前確定単語 `ctx` に対する文脈共起ルールが存在するか返す。
@@ -532,10 +619,11 @@ impl FrequencyPredictor {
     /// `frequencies` および `context_frequencies`（文脈共起プリセット・手動登録語）から、
     /// 見出し語補完（`Request::Completion` / opcode 4）用の高速インデックスを構築する。
     pub fn rebuild_completion_index(&mut self) {
-        let mut midashi_scores: HashMap<String, u64> = HashMap::new();
-        let mut context_to_midashi: HashMap<String, HashMap<String, u64>> = HashMap::new();
+        let mut midashi_scores: FxHashMap<String, u64> = FxHashMap::default();
+        let mut context_to_midashi: FxHashMap<String, FxHashMap<String, u64>> =
+            FxHashMap::default();
         // 候補表記 -> (最も優先度の高い送りなし見出し語, スコア)
-        let mut word_to_reading: HashMap<String, (String, u64)> = HashMap::new();
+        let mut word_to_reading: FxHashMap<String, (String, u64)> = FxHashMap::default();
 
         // 1. frequencies から送りなし見出し語スコアと (表記 -> 見出し語) 逆引きマップを構築
         for (midashi, cand_map) in &self.frequencies {
@@ -720,17 +808,15 @@ impl FrequencyPredictor {
         }
 
         let single_ctx_map = if context_ranking && context.len() == 1 {
-            self.completion_index
-                .context_to_midashi
-                .get(context[0].as_ref())
+            self.get_completion_context_map(context[0].as_ref())
         } else {
             None
         };
-        let multi_ctx_maps: Vec<&HashMap<String, u64>> =
+        let multi_ctx_maps: Vec<&FxHashMap<String, u64>> =
             if context_ranking && context.len() > 1 {
                 context
                     .iter()
-                    .filter_map(|c| self.completion_index.context_to_midashi.get(c.as_ref()))
+                    .filter_map(|c| self.get_completion_context_map(c.as_ref()))
                     .collect()
             } else {
                 Vec::new()
@@ -760,7 +846,8 @@ impl FrequencyPredictor {
         };
 
         // 1. upstream_cands 内に存在する候補のスコアと位置を記録
-        let mut upstream_set: HashSet<&'a str> = HashSet::with_capacity(upstream_cands.len());
+        let mut upstream_set: FxHashSet<&'a str> =
+            FxHashSet::with_capacity_and_hasher(upstream_cands.len(), FxBuildHasher::default());
         let mut scored_candidates: Vec<(&'a str, u64, bool, usize, usize)> = Vec::new();
         for (idx, &cand) in upstream_cands.iter().enumerate() {
             upstream_set.insert(cand);
@@ -773,7 +860,7 @@ impl FrequencyPredictor {
         // 2. upstream_cands から漏れた（yaskkserv2 の 64 件上限等で脱落した）インデックス内の前方一致見出し語を収集
         //    ソート済み配列への二分探索（partition_point）により O(log M + K) で前方一致範囲のみを走査する
         let mut extra_scored: Vec<(&'a str, u64, usize)> = Vec::new();
-        let mut seen_extra: HashSet<&'a str> = HashSet::new();
+        let mut seen_extra: FxHashSet<&'a str> = FxHashSet::default();
 
         let start = self
             .completion_index
@@ -856,7 +943,8 @@ impl FrequencyPredictor {
 
         let mut result: Vec<&'a str> =
             Vec::with_capacity(upstream_cands.len().max(scored_candidates.len()).min(MAX_TOTAL_COMPLETIONS));
-        let mut emitted: HashSet<&'a str> = HashSet::with_capacity(MAX_TOTAL_COMPLETIONS);
+        let mut emitted: FxHashSet<&'a str> =
+            FxHashSet::with_capacity_and_hasher(MAX_TOTAL_COMPLETIONS, FxBuildHasher::default());
 
         for (m, _, _, _, _) in scored_candidates {
             if result.len() >= MAX_TOTAL_COMPLETIONS {
@@ -1089,7 +1177,7 @@ pub fn is_unverified_okuri_fragment(cand_clean: &str) -> bool {
 /// 送り仮名ブロック `[...]` や注釈 `;...` を解析し、純粋な候補文字列のリストを返す。
 pub fn parse_dict_line_candidates(cands_part: &str) -> Vec<String> {
     let mut candidates: Vec<&str> = Vec::new();
-    let mut seen: Option<HashSet<&str>> = None;
+    let mut seen: Option<FxHashSet<&str>> = None;
     let trimmed = cands_part.trim_matches('/');
     if trimmed.is_empty() {
         return Vec::new();
@@ -1940,5 +2028,66 @@ mod tests {
             None,
         );
         assert!(!not_matched);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_morphological_compound_context_ranking_and_completion() {
+        let mut predictor = FrequencyPredictor::new(None);
+        predictor.merge_default_presets().unwrap();
+
+        // 1. 「鶏むね肉」確定後 -> 形態素解析で右主辞「肉」に解決され、「切」が第1候補になること
+        assert_eq!(predictor.resolve_context_key("鶏むね肉"), Some("肉"));
+        let ranked_tori =
+            predictor.rank_candidates_borrowed(&["鶏むね肉"], "きr", &["着", "切", "伐"], false);
+        assert_eq!(ranked_tori[0], "切");
+
+        // 2. 「腕時計」確定後 -> 右主辞「時計」に解決され、「指」が第1候補になること
+        assert_eq!(predictor.resolve_context_key("腕時計"), Some("時計"));
+        let ranked_watch =
+            predictor.rank_candidates_borrowed(&["腕時計"], "さs", &["刺", "差", "指"], false);
+        assert_eq!(ranked_watch[0], "指");
+
+        // 3. 純カタカナ複合語「デジタルカメラ」確定後 -> 右主辞「カメラ」に解決され、「撮」が第1候補になること
+        assert_eq!(
+            predictor.resolve_context_key("デジタルカメラ"),
+            Some("カメラ")
+        );
+        assert!(predictor.has_context_rules("デジタルカメラ"));
+        let ranked_cam = predictor.rank_candidates_borrowed(
+            &["デジタルカメラ"],
+            "とr",
+            &["取", "採", "撮"],
+            false,
+        );
+        assert_eq!(ranked_cam[0], "撮");
+
+        // 4. 連文節・助詞付きフレーズ「高速バスに」確定後 -> 主辞「バス」に解決され、「乗」が第1候補になること
+        assert_eq!(predictor.resolve_context_key("高速バスに"), Some("バス"));
+        let ranked_bus =
+            predictor.rank_candidates_borrowed(&["高速バスに"], "のr", &["載", "乗"], false);
+        assert_eq!(ranked_bus[0], "乗");
+
+        // 5. 単一形態素の別義語（「皮肉」「克服」）では「肉」「服」へ誤発火しないこと
+        assert_eq!(predictor.resolve_context_key("皮肉"), None);
+        assert_eq!(predictor.resolve_context_key("克服"), None);
+        let ranked_hiniku =
+            predictor.rank_candidates_borrowed(&["皮肉"], "きr", &["着", "切", "伐"], false);
+        assert_eq!(ranked_hiniku, vec!["着", "切", "伐"]);
+
+        // 6. 複合語「市立病院」確定後の見出し補完（opcode 4）でも「病院」クラスタ連想が発火し「しょうじょう」が昇格すること
+        assert_eq!(
+            predictor.resolve_completion_context_key("市立病院"),
+            Some("病院")
+        );
+        let comp = predictor
+            .complete_and_rank_midashi(
+                &["市立病院"],
+                "しょ",
+                &["しょ", "しょうせつ", "しょうじょう"],
+                true,
+            )
+            .expect("should rank completion via morphological context");
+        assert_eq!(comp[0], "しょうじょう");
     }
 }

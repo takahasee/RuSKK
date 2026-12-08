@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,6 +8,7 @@ use tokio::time::Instant;
 use tracing::{debug, error, info, trace, warn};
 
 use crate::backend::Backend;
+use crate::cache::{CachedOkuriProbe, FxBuildHasher, FxHashSet};
 use crate::config::BackendOrder;
 use crate::encoding::{
     contains_okuri_bracket_block, decode_euc_or_utf8, extract_first_candidate,
@@ -378,22 +378,26 @@ async fn handle_client(
                     }
                 };
 
-                // 文脈共起ルールが存在しない直前語は None に正規化し、LookupCache の重複登録・ミスを防ぐ
-                let has_ctx_rules = if proxy.context_ranking
+                // 文脈共起ルールが存在する正規化文脈キー（完全一致、または形態素解析による右主辞キー）へ解決する。
+                // 未該当語は None に正規化し、また「鶏むね肉」→「肉」のように同一主辞の LookupCache エントリを集約共有する。
+                let resolved_ctx: Option<Arc<str>> = if proxy.context_ranking
                     && !is_affix
                     && let Some(ref c) = session_ctx_snapshot
                 {
                     let guard = proxy.predictor.read().unwrap_or_else(|e| e.into_inner());
-                    guard.has_context_rules(c)
+                    guard.resolve_context_key(c).map(|key| {
+                        if key == c.as_ref() {
+                            Arc::clone(c)
+                        } else {
+                            Arc::from(key)
+                        }
+                    })
                 } else {
-                    false
+                    None
                 };
-                let ctx_ref = if has_ctx_rules
-                    && let Some(ref c) = session_ctx_snapshot
-                {
-                    std::slice::from_ref(c)
-                } else {
-                    &[]
+                let ctx_ref = match resolved_ctx {
+                    Some(ref c) => std::slice::from_ref(c),
+                    None => &[],
                 };
 
                 let lookup_start = Instant::now();
@@ -534,6 +538,40 @@ async fn handle_client(
                     crate::okuri::classify_midashi(&prefix_str),
                     crate::okuri::MidashiKind::Normal(_)
                 );
+                let comp_ctx_resolved: Option<Arc<str>> = if !is_affix_comp && proxy.context_ranking
+                {
+                    let peeked = {
+                        let mut ctx = shared_context.lock().unwrap_or_else(|e| e.into_inner());
+                        ctx.peek_context_for_completion(&prefix_str, start)
+                    };
+                    if let Some(c) = peeked {
+                        let guard = proxy.predictor.read().unwrap_or_else(|e| e.into_inner());
+                        guard.resolve_completion_context_key(&c).map(|key| {
+                            if key == c.as_ref() {
+                                c
+                            } else {
+                                Arc::from(key)
+                            }
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let comp_ctx_key = comp_ctx_resolved.as_deref();
+
+                // 【ゼロレイテンシ・補完キャッシュ参照】
+                // タイピング中の同一文脈・同一プレフィックス補完は TCP 往復およびソートを完全バイパスして即答する
+                if let Some(cached_comp) = proxy
+                    .lookup_cache
+                    .get_completion_by_ref(comp_ctx_key, &prefix_str)
+                {
+                    trace!(?peer, prefix = ?prefix_str, "completion cache hit");
+                    write_client_response(&mut writer, &cached_comp).await?;
+                    continue;
+                }
+
                 let (mut response, hit) = if is_affix_comp {
                     // 接尾語補完（例: `4>せ `）などは SKK 辞書を持つ yaskkserv2 へ直接照会
                     let (resp, ok) = lookup_single_backend(
@@ -562,13 +600,7 @@ async fn handle_client(
                     }
                 };
                 if !is_affix_comp && is_found(&response) {
-                    let comp_ctx_snapshot = if proxy.context_ranking {
-                        let mut ctx = shared_context.lock().unwrap_or_else(|e| e.into_inner());
-                        ctx.peek_context_for_completion(&prefix_str, start)
-                    } else {
-                        None
-                    };
-                    let comp_ctx_ref = match comp_ctx_snapshot {
+                    let comp_ctx_ref = match comp_ctx_resolved {
                         Some(ref c) => std::slice::from_ref(c),
                         None => &[],
                     };
@@ -588,8 +620,16 @@ async fn handle_client(
                         response = new_response;
                     }
                 }
-                trace!(?peer, ?hit, resp = ?String::from_utf8_lossy(&response), "completion upstream response");
-                write_client_response(&mut writer, &response).await?;
+                let resp_arc: Arc<[u8]> = Arc::from(response);
+                if is_found(&resp_arc) {
+                    proxy.lookup_cache.insert_completion_by_ref(
+                        comp_ctx_key,
+                        &prefix_str,
+                        Arc::clone(&resp_arc),
+                    );
+                }
+                trace!(?peer, ?hit, resp = ?String::from_utf8_lossy(&resp_arc), "completion upstream response");
+                write_client_response(&mut writer, &resp_arc).await?;
             }
         }
     }
@@ -718,44 +758,68 @@ async fn filter_okuri_nashi_candidates<'a>(
         return cands;
     };
 
-    let probe_timeout = proxy
-        .yaskkserv2
-        .timeout
-        .min(Duration::from_millis(40))
-        .min(remaining);
-    if probe_timeout.is_zero() {
-        return cands;
-    }
+    let probe_entry_opt = if let Some(cached) = proxy.lookup_cache.get_okuri_probe(&ari_midashi) {
+        cached
+    } else {
+        let probe_timeout = proxy
+            .yaskkserv2
+            .timeout
+            .min(Duration::from_millis(40))
+            .min(remaining);
+        if probe_timeout.is_zero() {
+            return cands;
+        }
 
-    let req = Request::Lookup(ari_midashi.as_bytes());
-    let Ok(resp) = proxy
-        .yaskkserv2
-        .query_with_timeout(&req, probe_timeout)
-        .await
-    else {
+        let req = Request::Lookup(ari_midashi.as_bytes());
+        let Ok(resp) = proxy
+            .yaskkserv2
+            .query_with_timeout(&req, probe_timeout)
+            .await
+        else {
+            // 一時タイムアウト・エラー時はネガティブキャッシュせずそのまま返す
+            return cands;
+        };
+
+        let built = if is_found(&resp) {
+            let ari_cands = crate::encoding::parse_candidates_unpacked_borrowed(&resp);
+            let mut ari_stems = FxHashSet::with_capacity_and_hasher(
+                ari_cands.len(),
+                FxBuildHasher::default(),
+            );
+            let mut ari_skeletons = FxHashSet::with_capacity_and_hasher(
+                ari_cands.len(),
+                FxBuildHasher::default(),
+            );
+            for raw in ari_cands {
+                let clean = crate::frequency::clean_candidate(raw);
+                if !clean.is_empty() {
+                    ari_stems.insert(clean.to_string());
+                    let skel = crate::okuri::extract_kanji_skeleton(clean);
+                    if !skel.is_empty() {
+                        ari_skeletons.insert(skel);
+                    }
+                }
+            }
+            if ari_stems.is_empty() {
+                None
+            } else {
+                Some(Arc::new(CachedOkuriProbe {
+                    stems: ari_stems,
+                    skeletons: ari_skeletons,
+                }))
+            }
+        } else {
+            None
+        };
+        proxy
+            .lookup_cache
+            .insert_okuri_probe(&ari_midashi, built.clone());
+        built
+    };
+
+    let Some(probe) = probe_entry_opt else {
         return cands;
     };
-    if !is_found(&resp) {
-        return cands;
-    }
-
-    let ari_cands = crate::encoding::parse_candidates_unpacked_borrowed(&resp);
-    if ari_cands.is_empty() {
-        return cands;
-    }
-
-    let mut ari_stems = std::collections::HashSet::with_capacity(ari_cands.len());
-    let mut ari_skeletons = std::collections::HashSet::with_capacity(ari_cands.len());
-    for raw in ari_cands {
-        let clean = crate::frequency::clean_candidate(raw);
-        if !clean.is_empty() {
-            ari_stems.insert(clean.to_string());
-            let skel = crate::okuri::extract_kanji_skeleton(clean);
-            if !skel.is_empty() {
-                ari_skeletons.insert(skel);
-            }
-        }
-    }
 
     let kept: Vec<&'a str> = cands
         .iter()
@@ -765,8 +829,8 @@ async fn filter_okuri_nashi_candidates<'a>(
             !crate::okuri::candidate_matches_okuri_ari_stems(
                 clean,
                 last_c,
-                &ari_stems,
-                &ari_skeletons,
+                &probe.stems,
+                &probe.skeletons,
             )
         })
         .collect();
@@ -1347,7 +1411,8 @@ fn append_unique_by_clean<'a>(
     dst: &mut Vec<&'a str>,
     src: impl IntoIterator<Item = &'a str>,
 ) {
-    let mut seen: HashSet<&'a str> = HashSet::with_capacity(dst.len() + 8);
+    let mut seen: FxHashSet<&'a str> =
+        FxHashSet::with_capacity_and_hasher(dst.len() + 8, FxBuildHasher::default());
     for &existing in dst.iter() {
         let clean = crate::frequency::clean_candidate(existing);
         if !clean.is_empty() {
@@ -1429,7 +1494,8 @@ async fn lookup_affix(
         {
             let raw_cands = parse_candidates_borrowed(&primary_resp);
             let mut sanitized: Vec<&str> = Vec::with_capacity(raw_cands.len());
-            let mut seen: HashSet<&str> = HashSet::with_capacity(raw_cands.len());
+            let mut seen: FxHashSet<&str> =
+                FxHashSet::with_capacity_and_hasher(raw_cands.len(), FxBuildHasher::default());
             for cand in raw_cands {
                 let cleaned = cand.trim_matches(['>', '?']);
                 let word = crate::frequency::clean_candidate(cleaned);

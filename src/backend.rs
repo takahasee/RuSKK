@@ -234,16 +234,6 @@ impl Backend {
                 true,
             ));
         }
-        if let Err(source) = reader.get_mut().flush().await {
-            debug!(backend = %self.name, attempt, error = %source, "flush failed on connection, resetting");
-            return Err((
-                BackendError::Io {
-                    backend: self.name.to_string(),
-                    source,
-                },
-                true,
-            ));
-        }
 
         let mut buf = Vec::with_capacity(1024);
         let mut take_reader = reader.take(MAX_BACKEND_RESPONSE_BYTES as u64 + 1);

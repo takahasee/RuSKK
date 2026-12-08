@@ -39,11 +39,11 @@ macSKK  →  RuSKKserv (:1178, UTF-8)  →  yaskkserv2 (:1179, デフォルト�
    - ユーザー辞書の学習順序を冪等に取り込むインポートコマンド（`import-user-dict`）と SIGHUP ホットリロードを完備。
 6. **並行クエリプール・インメモリキャッシュ・初回変換耐性・Apple Silicon 最適化**:
    - **接続プール & 並行クエリ・初回変換耐性**: 容量 12 本のノンブロッキング接続プール（失効接続一括破棄＋余剰バッファ残留接続の破棄リカバリ対応）を導入し、送りあり活用展開＋yaskkserv2 並列照会、先頭バックエンド 200ms 超過時の並列ヘッジフォールバック、同期システム辞書 FFI のデッドライン（850ms）内制御＋`block_in_place` 隔離＋単一有界プリウォームワーカー（最大 256 件）に対応。
-   - **インメモリ変換キャッシュ (`LookupCache`)**: 容量 4,096 件の高速キャッシュ（`LookupKeyRef` 借用キー照合・`Arc` 共有によるヒット時ゼロコピー・直前確定文脈分離＋全候補非該当時の共通キャッシュ再利用・SIGHUP 自動クリア対応）により、過去に変換した単語や頻出語を **0.1ms 未満（ナノ秒オーダー）** で即答。
-   - **ゼロコピー & Apple Silicon 最適化**: パースの借用スライス化、EUC-JP 一括 SIMD デコード（`decode_euc_response_to_utf8` / 2バイト UTF-8 衝突回避）、`encode_euc_jp_cow`、ハイブリッド $O(N)$ 重複排除、Apple Silicon 128バイト キャッシュライン整合（`#[repr(align(128))]`）、`memchr` NEON ベクトル走査、Full LTO、`mimalloc` を完備。
+   - **インメモリ真の LRU キャッシュ群 (`LookupCache`)**: 通常変換（4,096 件）・見出し補完 `opcode 4`（1,024 件）・`Strict Okuri` 送りありプローブ（2,048 件）のすべてを Safe Rust 製 `FxHasher` + 連続配列双方向リスト (`LruCore`) による **$O(1)$ 真の LRU** で管理（`SIGHUP` 時に一括クリア）。最頻出語が退去されず **0.1ms 未満（ナノ秒オーダー）** で即答します。
+   - **ゼロコピー & Apple Silicon 最適化**: パースの借用スライス化、EUC-JP 一括 SIMD デコード（`decode_euc_response_to_utf8` / 2バイト UTF-8 衝突回避）、`encode_euc_jp_cow`、ハイブリッド $O(N)$ 重複排除（16 件超で `FxHashSet`）、Apple Silicon 128バイト キャッシュライン整合（`#[repr(align(128))]`）、`memchr` NEON ベクトル走査、Full LTO、`mimalloc` を完備。
 7. **セキュリティと運用の堅牢性**:
-   - `yaskkserv2` を `--listen-address 127.0.0.1 --no-daemonize` でループバック限定・フォアグラウンド管理にし、意図しない外部公開とリスポーンループを根絶。
-   - 本番 `RUST_LOG` の既定値を `info` とし、入力本文ログは `trace!` + エスケープ出力（`?`）へ隔離。`LOG_DIR`・キャッシュディレクトリ（`0700`）・Google キャッシュ（既存時 `0600`）・seed ファイル（`0600` + 一時ファイル排他・`sync_all`・`rename` によるアトミック保存）・`/usr/bin/pkill -u <uid>` 限定の SIGHUP 送信・plist テンプレートエスケープ（`escape_plist_sed`）を徹底。
+   - `yaskkserv2` を `--listen-address 127.0.0.1 --no-daemonize` でループバック限定・フォアグラウンド管理にし、意図しない外部公開とリスポーンループを根絶。起動スクリプト（`scripts/wait-and-run-ruskkserv.sh`）も `yaskkserv2` を `0.2` 秒周期で待機し、`azooKey` GUI 未起動時でもプロキシをブロックせず立ち上げます。
+   - 本番 `RUST_LOG` の既定値を `info` とし、入力本文ログは `trace!` + エスケープ出力（`?`）へ隔離。LaunchAgent plist への `Umask`（`0077`）強制、`LOG_DIR`・キャッシュディレクトリ（`0700`）・Google キャッシュ（既存時 `0600`）・seed ファイル（`0600` + 一時ファイル排他・`sync_all`・`rename` によるアトミック保存）・`/usr/bin/pkill -u <uid>` 限定の SIGHUP 送信・plist テンプレートエスケープ（`escape_plist_sed`）を徹底。
    - skkserv リクエストスマグリング防止（見出し語内空白・制御文字拒否）・同時接続数上限（64）・アイドルタイムアウト（600秒）・`--listen` の `SocketAddr` 検証（非ループバック指定時警告）・オーバーフロー安全な `saturating_*` 計算を実装。
 
 ---
@@ -53,7 +53,7 @@ macSKK  →  RuSKKserv (:1178, UTF-8)  →  yaskkserv2 (:1179, デフォルト�
 ### 1. ビルド & テスト
 ```sh
 cargo build --release  # ./target/release/ruskkserv
-cargo test             # 全 98 件のユニット・結合テスト合格を確認
+cargo test             # 全 101 件のユニット・結合テスト合格を確認
 ```
 
 ### 2. LaunchAgent による常駐運用
@@ -78,12 +78,16 @@ cp launchd/config.env.example launchd/config.env
 macSKK のローカル履歴保存による文脈上書きと、補完タイマーによる誤爆を根絶します。
 
 ```sh
-# 1. 変換履歴のユーザー辞書保存を OFF（RuSKKserv の文脈予測をフル活用）
+# 1. 変換履歴のユーザー辞書保存を OFF（RuSKKserv の文脈予測をフル活用）し、リクエストも UTF-8 (4) に統一
 python3 -c "
 import subprocess, plistlib
 out = subprocess.check_output(['defaults', 'export', 'net.mtgto.inputmethod.macSKK', '-'])
 d = plistlib.loads(out)
-d.setdefault('skkserv', {})['saveToUserDict'] = False
+skk = d.setdefault('skkserv', {})
+skk['saveToUserDict'] = False
+skk['encoding'] = 4
+skk['requestEncoding'] = 4
+skk['responseEncoding'] = 4
 p = subprocess.Popen(['defaults', 'import', 'net.mtgto.inputmethod.macSKK', '-'], stdin=subprocess.PIPE)
 p.communicate(plistlib.dumps(d))
 "
@@ -136,6 +140,8 @@ macSKK (入力) ─┬─ [opcode 4 (補完)] ─→ 通常見出し: 参照順�
 
 直前に確定した単語（漢字を含む単語、および `context_frequencies` に登録済みのカタカナ・ひらがな・英字等の文脈語）を記憶（複数 TCP セッション間で共有・有効期限 60 秒）し、共起辞書に基づいて候補スコアを加算（$\text{Context Score} \times 10$）して第1候補へ昇格させます。
 
+* **形態素解析（`CFStringTokenizer`）による複合語・フレーズの右主辞フォールバック**:
+  直前確定単語が共起辞書に完全一致しない複合語や助詞付きフレーズ（例: `鶏むね肉` → `肉`、`腕時計` → `時計`、`デジタルカメラ` → `カメラ`、`高速バスに` → `バス`、`市立病院` → `病院`）であっても、macOS の `CFStringTokenizer` で形態素分割して右主辞（ヘッド名詞）へ自動フォールバックし、変換および見出し補完の文脈ソートを発火させます（単一形態素の別義語 `皮肉`・`克服` 等では分割されないため誤発火しません）。
 * **macSKK の機械的 1 文字 Lookup 対策**:
   macSKK は ▽ 入力開始時に先頭 1 文字（例: `き`, `さ`）を自動照会します。RuSKKserv は新しい見出し語が保留中見出しの前方一致伸長（`き`→`きr`、`に`→`にく`、`さ`→`さい`）かつ未確定の場合、入力途中の伸長とみなして**文脈昇格せずに安全に破棄**し、真の確定文脈のみを保持します。また、接頭語・接尾語は直前確定文脈を上書きしません。
 * **補完連射ガード**:
@@ -153,10 +159,10 @@ macOS のシステム国語辞典（大辞林等）に項目が存在する単�
   辞書掲載語や注釈付きの一般的な日本語単語をベース 100 点とし、さらに送りなし見出しでは送り仮名・助詞混入のない純粋な名詞・記号候補に形状ボーナス（20 点）を付与することで、動詞活用断片や助詞混じり断片（`がそ`→`貸そ`、`みぎや`→`右や`、`げそ`→`解そ` 等）を確実に後方へ沈めます。また、`DCSCopyTextDefinition` の形態素ステミングによる誤ヒット（`貸そ` が `【貸す】` にマッチする等）は定義ヘッダの見出し語照合により厳密に排除されます。さらに、`azookey-first` モードで azooKey が未検証断片や国語辞典未掲載の誤結合（`せつびご`→`設備後` 等）を第1候補に返した場合、および `frequencies` の最上位登録語（`みぎや`→`→` 等）を欠いている場合は、自動的に `yaskkserv2` の候補を補完マージして再整列します（接頭語・接尾語見出しに対しては SKK 辞書の疑問符注釈 `;?` 等による順位逆転を防ぐため注釈加点を除外）。
 * **送りあり（動詞・形容詞）の終止形復元照会**:
   送りあり見出し（例: `かk`, `すばらしi`, `おもt`, `たかk`）の語幹（`書`, `素晴らし`, `思`, `高`）に対しても、送り仮名を補った終止形（`書く`, `素晴らしい`, `思う`, `高い`）を自動合成して大辞林を引くため、動詞・形容詞も角括弧展開後に注釈付き異義候補へ追い越されません。
-* **インメモリ FIFO キャッシュ & バックグラウンドプリウォーム**:
-  macOS DictionaryServices API (`DCSCopyTextDefinition`) の判定結果を最大 20,000 件の FIFO キャッシュで保持し、マルチスレッドランタイム上では `block_in_place` で非同期ワーカーから隔離。予算超過でスキップした未キャッシュ候補は単一の有界バックグラウンドワーカースレッド（キュー上限 256 件・フォアグラウンド譲歩付き）でキャッシュへ登録します。
+* **インメモリ真の LRU キャッシュ & バックグラウンドプリウォーム**:
+  macOS DictionaryServices API (`DCSCopyTextDefinition`) の判定結果および補完読み推定 (`ReadingCache`) をそれぞれ最大 20,000 件の $O(1)$ 真の LRU キャッシュ (`LruCore`) で保持し、マルチスレッドランタイム上では `block_in_place` で非同期ワーカーから隔離。予算超過でスキップした未キャッシュ候補は単一の有界バックグラウンドワーカースレッド（キュー上限 256 件・フォアグラウンド譲歩付き）でキャッシュへ登録します。
 * **送りなし／送りありの厳密分離（Strict Okuri）**:
-  送りなし見出し（例: `おおもり`）の辞書エントリに混入している送りあり重複候補（例: `大盛り`）を、`yaskkserv2` 側の対応する送りあり見出し（例: `おおもr` → `大盛`）の漢字骨格と照合して自動除外します（除外後に候補が 0 件になる `うちあわせ` → `打ち合わせ/打合せ` 等、および `お母さん`・`お握り`・`食べ物`・`丸の内`・`天ぷら`・`赤みそ`・`或る`・`斯く` 等は保持）。
+  送りなし見出し（例: `おおもり`）の辞書エントリに混入している送りあり重複候補（例: `大盛り`）を、`yaskkserv2` 側の対応する送りあり見出し（例: `おおもr` → `大盛`）の漢字骨格と照合して自動除外します（プローブ結果も最大 2,048 件の真の LRU キャッシュで保持し、文脈切替時の再照会をゼロ化。除外後に候補が 0 件になる `うちあわせ` → `打ち合わせ/打合せ` 等、および `お母さん`・`お握り`・`食べ物`・`丸の内`・`天ぷら`・`赤みそ`・`或る`・`斯く` 等は保持）。
 
 > **ロールバック**: 注釈・システム辞書優先を無効化したい場合は `--annotation-priority=false` または環境変数 `RUSKKSERV_ANNOTATION_PRIORITY=0`、送りなし／送りあり厳密分離（Strict Okuri）を無効化したい場合は `--strict-okuri=false` または `RUSKKSERV_STRICT_OKURI=0` で即座に切り替えられます（CLI 引数が優先されます）。
 
@@ -166,16 +172,16 @@ macOS のシステム国語辞典（大辞林等）に項目が存在する単�
 
 * **`yaskkserv2` の辞書順 64 件上限からの脱落救済と優先昇格**:
   `frequencies`（ユーザー辞書履歴）および `context_frequencies`（文脈共起プリセット・手動登録語）に登場する送りなし単語の平仮名見出し語をロード時に索引化し、五十音順先頭 64 件から漏れやすい実用見出し語（`かいしゃ`, `こんかい`, `しんせき` 等）や下位に埋もれやすい複合語（`しんりん`, `れぽーと` 等）を先頭へ注入・昇格させます。
-* **直前確定文脈に基づくクラスタ連想補完**:
-  直前に確定した単語（例: 「病院」「診る」「木」「確認」等）を読み取り専用で参照し（保留中文脈は一切変更・汚染しません）、順方向・逆方向および同一ターゲット動詞を共有する意味クラスタの見出し語（例: 「病院」確定後の `4しょ ` → `しょうじょう`）を最優先で補完候補の先頭へ引き上げます。
+* **直前確定文脈に基づくクラスタ連想補完 & 補完 LRU キャッシュ**:
+  直前に確定した単語（例: 「病院」「診る」「木」「確認」等）を読み取り専用で参照し（保留中文脈は一切変更・汚染しません）、複合語（例: 「市立病院」→「病院」）の `CFStringTokenizer` 右主辞フォールバックも含めて順方向・逆方向および同一ターゲット動詞を共有する意味クラスタの見出し語（例: 「病院」確定後の `4しょ ` → `しょうじょう`）を最優先で補完候補の先頭へ引き上げます。補完結果も最大 1,024 件の真の LRU キャッシュ（`SIGHUP` 時クリア）で保持するため、打鍵中の同一プレフィックス・同一文脈照会は 0.1ms 未満で即答します。
 
 ### ⑤ パフォーマンス・ハードウェア最適化 & セキュリティ対策
 
-- **ゼロコピー・ファストパス**: 単一候補やランキング対象外応答はパース・ヒープ確保を完全スキップして直結転送。`LookupCache` は `LookupKeyRef` 借用キー照合と `Arc<[u8]>` / `Arc<str>` 保持によりヒット時のキー確保とコピーをゼロ化。
-- **$O(1)$ 送り仮名語幹照合 & $O(N)$ 重複排除**: seed ロード時に文脈キー・候補の双方へ送りあり動詞・形容詞の語幹（「切る」→「切」、「確認する」→「確認」等）のみを事前展開。候補展開・マージ時は 16 件超で `HashSet` を併用するハイブリッド重複排除を使用。
-- **EUC-JP / UTF-8 エンコーディング対応と防御的復元**: `UpstreamEncoding::EucJp` 向けに `decode_euc_response_to_utf8` で走査を最小化しつつ 2 バイト UTF-8 衝突回避および `yaskkserv2` 由来 `&#x<UTF-8 hex>` の自動復元を行い、`encode_euc_jp_cow` で送信時の中間バッファコピーを削減。さらに `--yaskkserv2-encoding=utf8`（`RUSKKSERV_YASKKSERV2_ENCODING=utf8`）により `yaskkserv2 --midashi-utf8` + `--utf8` 辞書と完全 UTF-8 通信が可能。
+- **ゼロコピー・ファストパス & 真の LRU キャッシュ群**: 単一候補やランキング対象外応答はパース・ヒープ確保を完全スキップして直結転送。`LookupCache` は変換（4,096 件）・補完（1,024 件）・送りありプローブ（2,048 件）のすべてを `LookupKeyRef` 借用キー照合と `Arc` 共有、`FxHash` + 連続配列双方向リスト (`LruCore`) による $O(1)$ 真の LRU で管理し、ヒット時のキー確保とコピーをゼロ化（複合語文脈の正規化キャッシュ共有にも対応）。
+- **$O(1)$ 送り仮名語幹照合 & $O(N)$ 重複排除**: seed ロード時に文脈キー・候補の双方へ送りあり動詞・形容詞の語幹（「切る」→「切」、「確認する」→「確認」等）のみを事前展開。候補展開・マージ時は `FxHashSet` による高速重複排除（16 件超で遅延構築）を使用。
+- **EUC-JP / UTF-8 エンコーディング対応と防御的復元**: `UpstreamEncoding::EucJp` 向けに `decode_euc_response_to_utf8` で走査を最小化しつつ 2 バイト UTF-8 衝突回避および `yaskkserv2` 由来 `&#x<UTF-8 hex>` の自動復元を行い、`encode_euc_jp_cow` で送信時の中間バッファコピーを削減。さらに `--yaskkserv2-encoding=utf8`（`RUSKKSERV_YASKKSERV2_ENCODING=utf8`）により `yaskkserv2 --midashi-utf8` + `--utf8` 辞書と完全 UTF-8 通信が可能（macSKK の `requestEncoding` も UTF-8 に統一することで End-to-End ゼロコピー化）。
 - **PDQsort & Apple Silicon 最適化**: 候補整列に `sort_unstable_by` を採用。`SharedContextState` を 128 バイト境界に配置（`#[repr(align(128))]`）し、`memchr` NEON ベクトル走査、Full LTO、`mimalloc` を採用。
-- **プロトコル・接続・権限防御**: skkserv リクエスト内空白・制御文字の拒否（スマグリング防止）、`BufReader` 未読余剰バイト残留接続の破棄、同時接続上限（64）・無通信タイムアウト（600秒）、`--listen` の `SocketAddr` 検証、プライバシ保護ログ（既定 `info`・`LOG_DIR`・キャッシュディレクトリ `0700`・Google キャッシュ（既存時）／seed ファイル `0600`・seed はアトミック保存）を実装。
+- **プロトコル・接続・権限防御**: skkserv リクエスト内空白・制御文字の拒否（スマグリング防止）、`BufReader` 未読余剰バイト残留接続の破棄、同時接続上限（64）・無通信タイムアウト（600秒）・書き込みタイムアウト（5秒）、`--listen` の `SocketAddr` 検証、プライバシ保護ログ（既定 `info`・LaunchAgent `Umask = 63` [`0077`]・`LOG_DIR`・キャッシュディレクトリ `0700`・Google キャッシュ（既存時）／seed ファイル `0600`・seed はアトミック保存）、`yaskkserv2` 優先・非ブロッキング起動を実装。
 
 ---
 
@@ -342,14 +348,14 @@ Options:
 ### 本プロジェクトのソースコード・同梱プリセット
 [MIT License](LICENSE)
 
-本リポジトリのソースコード・スクリプト類およびバイナリ同梱プリセット（`data/default-seed.json`）は MIT License で提供されています。`data/default-seed.json` は完全手動作成アンカー（スコア `10`、基本 751 キー / 849 ペア）のみで構成されており、外部の学習済みモデルや辞書データに由来するエントリは含みません。
+本リポジトリのソースコード・スクリプト類（`FxHasher` や `LruCore` 等の独自データ構造を含む）およびバイナリ同梱プリセット（`data/default-seed.json`）はすべて MIT License で提供されています。`data/default-seed.json` は完全手動作成アンカー（スコア `10`、基本 751 キー / 849 ペア）のみで構成されており、外部の学習済みモデルや辞書データに由来するエントリは含みません。
 
 ### 依存クレート
-本リポジトリはソースコードのみを公開しており、コンパイル済みバイナリの配布は行いません。なお、リンクされるすべての Rust 依存クレートはパーミッシブライセンス（`MIT`、`MIT OR Apache-2.0`、`Unlicense OR MIT`、`(Apache-2.0 OR MIT) AND BSD-3-Clause`）であり、コピーレフトライセンスのコードは含みません（独自にビルド済みバイナリを第三者へ再配布する場合のみ、`LICENSE` に加え `encoding_rs` 内の WHATWG Encoding Standard 由来データに対する **BSD-3-Clause** 表示〔`Copyright © WHATWG (Apple, Google, Mozilla, Microsoft).`〕およびリンクされる各依存クレートのライセンス条文・著作権表示の添付が必要となります）。
+本リポジトリはソースコードのみを公開しており、コンパイル済みバイナリの配布は行いません。リンクされるすべての Rust 依存クレート（ビルド時の手続きマクロ依存を含む）はパーミッシブライセンス（`MIT`、`MIT OR Apache-2.0`、`Unlicense OR MIT`、`(Apache-2.0 OR MIT) AND BSD-3-Clause`、`(MIT OR Apache-2.0) AND Unicode-3.0`）であり、コピーレフトライセンスのコードは含みません（独自にビルド済みバイナリを第三者へ再配布する場合のみ、`LICENSE` に加え `encoding_rs` 内の WHATWG Encoding Standard 由来データに対する **BSD-3-Clause** 表示〔`Copyright © WHATWG (Apple, Google, Mozilla, Microsoft).`〕およびリンクされる各依存クレートのライセンス条文・著作権表示の添付が必要となります）。
 
 ### 連携する外部ソフトウェア・OS フレームワーク
 - **`yaskkserv2`**（`MIT OR Apache-2.0`）・**`azoo-key-skkserv` / `azooKey`**（`MIT`）・**`macSKK`**（`GPL-3.0-or-later`）とは、TCP の `skkserv` プロトコル経由で通信する独立した別プロセスとして連携します（リンクやコード共有はないため、`macSKK` 等の GPL ライセンスが RuSKKserv へ波及することはありません）。
-- **macOS 標準フレームワーク（`CoreServices` / `CoreFoundation`）** は、動的リンクにより `DictionaryServices` API（`DCSCopyTextDefinition`）による辞書見出し語の有無判定および `CFStringTokenizer` / `CFStringTransform` による補完用の読み推定のみを行い、辞書本文データの保存・複製・再配布は行いません。
+- **macOS 標準フレームワーク（`CoreServices` / `CoreFoundation`）** は、動的リンクにより `DictionaryServices` API（`DCSCopyTextDefinition`）による辞書見出し語の有無判定、および `CFStringTokenizer` / `CFStringTransform` による補完用の読み推定・文脈判定時の複合語形態素分割（右主辞抽出）のみを行い、辞書本文データの保存・複製・再配布は行いません。
 
 ### 外部データ・生成辞書ファイルのライセンス
 ローカルの辞書統合で使用する外部辞書データ（リポジトリ非同梱）には、各配布元のライセンスが適用されます。個人利用の範囲を超えて、これら外部データから生成・加工した辞書ファイルや seed ファイル（`~/.ruskkserv-frequency.json`）を第三者へ再配布する場合は、各配布元のライセンス条件に従ってください。

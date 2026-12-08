@@ -167,6 +167,16 @@
   - 送りあり並列＋`yaskkserv2` 並列マージ、`DEFAULT_MAX_POOL_SIZE = 12`、`LookupCache` 借用キー照合 (`LookupKeyRef`) / `insert_by_ref` & `Arc` 共有、`Backend.pool` の `std::sync::Mutex` 化、`SystemDictCache` / `ReadingCache` FIFO 退去・単一 `read`・`block_in_place`・単一有界 prewarm ワーカー (`enqueue_prewarm`)、`CompletionIndex` 二分探索 (`sorted_midashi`) & 借用返却、`decode_euc_response_to_utf8`・`encode_euc_jp_cow`・ハイブリッド $O(N)$ 重複排除を適用。
   - 補完 (`Request::Completion`) 直後の高速 `Lookup` で文脈が誤スキップされないよう `conn_last_lookup_time` による Lookup 限定のバースト判定へ改善。
 
+### ⑮ 高速ハッシュ・真の LRU・補完/プローブキャッシュ・形態素複合語文脈ソート (v0.3.2)
+- **高速ハッシュ (`FxHasher`) と $O(1)$ 真の Arena LRU キャッシュ (`src/cache.rs`, `src/system_dict.rs`)**:
+  - ローカル短文字列キー向けに Safe Rust の 64-bit 乗算ハッシュ (`FxHashMap` / `FxHashSet`) を実装し、重複排除・補完索引・全キャッシュのハッシュ照合を高速化。
+  - `LookupCache` (4,096 件)・`SystemDictCache` (20,000 件)・`ReadingCache` (20,000 件) の退去方式を従来の FIFO から連続配列双方向リスト (`LruCore`) による $O(1)$ 真の LRU へ刷新し、最頻出語が退去されない構成とした。
+  - 見出し語補完 (`opcode 4`) 用の `CompletionCache` (1,024 件) および `Strict Okuri` 送りあり辞書プローブ用の `OkuriProbeCache` (2,048 件) を `LookupCache` 内に統合し、`SIGHUP` リロード時に一括クリアされるゼロレイテンシ応答を実現。
+- **形態素解析 (`CFStringTokenizer`) を用いた複合語・連文節の右主辞文脈フォールバック (`src/system_dict.rs`, `src/frequency.rs`, `src/proxy.rs`)**:
+  - 直前確定単語が `context_frequencies` に完全一致しない複合語・修飾句・助詞付きフレーズ（例: `鶏むね肉`、`腕時計`、`デジタルカメラ`、`高速バスに`、`市立病院`）であっても、macOS `CFStringTokenizer` (`ja_JP`) で形態素分割（LRU キャッシュ 4,096 件付き）して右主辞（`肉`、`時計`、`カメラ`、`バス`、`病院`）へフォールバック照合・キャッシュキー集約を行う機能を追加。単一形態素語（`皮肉`、`克服` 等）は分割しないため誤爆しない。
+- **LaunchAgent 権限・非ブロッキング起動と macSKK End-to-End UTF-8 設定 (`launchd/`, `scripts/`)**:
+  - 全 LaunchAgent plist に `Umask = 63` (`0077`) を設定。`scripts/wait-and-run-ruskkserv.sh` を `0.2` 秒周期ポーリング化し、`azooKey` GUI 未起動時でも `yaskkserv2` 起動後にブロックせず `ruskkserv` を起動するよう改善。macSKK の `skkserv.requestEncoding = 4` (UTF-8) と `saveToUserDict = false` により End-to-End UTF-8 ゼロコピー通信と文脈ソート保護を確立。
+
 ---
 
 ## 3. LaunchAgent 運用仕様
@@ -191,7 +201,7 @@
 
 ```sh
 cargo build --release  # ./target/release/ruskkserv
-cargo test             # ユニットテスト & 結合テスト（全106件合格）
+- **テスト**: `cargo test`（全 101 件のユニット・結合テスト合格）
 cargo clippy           # 警告 0 件確認済み
 ./scripts/install-launchd.sh status  # 稼働状況確認
 ```

@@ -3,7 +3,9 @@
 //! 終止形・活用形の平仮名を合成し、azooKey から返った候補から語幹（単漢字）を抽出する。
 
 use std::collections::HashSet;
+use std::hash::BuildHasher;
 
+use crate::cache::FxHashSet;
 use crate::encoding::push_unique_str;
 use crate::frequency::clean_candidate;
 
@@ -678,11 +680,11 @@ pub fn okuri_nashi_probe_target(midashi: &str, cands: &[&str]) -> Option<(char, 
 }
 
 /// 候補 `clean` が送りあり見出しの語幹集合・漢字骨格集合と一致する送りあり重複候補かを判定する。
-pub fn candidate_matches_okuri_ari_stems(
+pub fn candidate_matches_okuri_ari_stems<S1: BuildHasher, S2: BuildHasher>(
     clean: &str,
     last_c: char,
-    ari_stems: &std::collections::HashSet<String>,
-    ari_skeletons: &std::collections::HashSet<String>,
+    ari_stems: &HashSet<String, S1>,
+    ari_skeletons: &HashSet<String, S2>,
 ) -> bool {
     if is_pure_okuri_nashi_candidate(clean) || is_preserved_classical_or_adverb(clean) {
         return false;
@@ -767,7 +769,7 @@ pub fn extract_stem_candidates_borrowed<'a>(
     query_midashi: &str,
 ) -> Vec<&'a str> {
     let mut stems = Vec::with_capacity(candidates.len());
-    let mut seen: Option<HashSet<&'a str>> = None;
+    let mut seen: Option<FxHashSet<&'a str>> = None;
     let query_char_count = query_midashi.chars().count();
     let suffix_char_count = okuri_suffix.chars().count();
     let stem_char_count = query_char_count.saturating_sub(suffix_char_count);

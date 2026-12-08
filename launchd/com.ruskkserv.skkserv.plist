@@ -39,6 +39,8 @@
     <true/>
     <key>KeepAlive</key>
     <true/>
+    <key>Umask</key>
+    <integer>63</integer>
     <key>StandardOutPath</key>
     <string>@LOG_DIR@/ruskkserv.log</string>
     <key>StandardErrorPath</key>

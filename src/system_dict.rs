@@ -2,10 +2,10 @@
 //! CoreServices の DictionaryServices API (DCSCopyTextDefinition) を呼び出し、
 //! 国語辞典に項目が存在する単語、および SKK 注釈付き単語を判定して高速にキャッシュする。
 
-use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 
+use crate::cache::LruCore;
 use crate::frequency::clean_candidate;
 use crate::okuri::{OkuriMidashi, parse_okuri_midashi_extended};
 
@@ -120,6 +120,8 @@ mod ffi {
         );
 
         pub fn CFStringTokenizerAdvanceToNextToken(tokenizer: *mut c_void) -> usize;
+
+        pub fn CFStringTokenizerGetCurrentTokenRange(tokenizer: *const c_void) -> CFRange;
 
         pub fn CFStringTokenizerCopyCurrentTokenAttribute(
             tokenizer: *mut c_void,
@@ -405,27 +407,19 @@ fn query_system_dict_definition_budgeted(
     Some(false)
 }
 
-/// システム辞書判定のインメモリキャッシュ（最大20,000件、FIFO 退去）
+/// システム辞書判定のインメモリキャッシュ（最大20,000件、O(1) 真の LRU 退去）
 const MAX_CACHE_ENTRIES: usize = 20_000;
 /// バックグラウンド事前登録キューの上限件数
 const MAX_PREWARM_QUEUE: usize = 256;
 
-struct SystemDictCacheInner {
-    map: HashMap<Arc<str>, bool>,
-    order: VecDeque<Arc<str>>,
-}
-
 pub struct SystemDictCache {
-    cache: RwLock<SystemDictCacheInner>,
+    cache: Mutex<LruCore<Arc<str>, bool>>,
 }
 
 impl Default for SystemDictCache {
     fn default() -> Self {
         Self {
-            cache: RwLock::new(SystemDictCacheInner {
-                map: HashMap::with_capacity(1024),
-                order: VecDeque::with_capacity(1024),
-            }),
+            cache: Mutex::new(LruCore::new(MAX_CACHE_ENTRIES)),
         }
     }
 }
@@ -435,7 +429,7 @@ impl SystemDictCache {
         Self::default()
     }
 
-    /// 単語がシステム辞書に存在するか、1 回の read ロック参照＋予算期限制御で判定する。
+    /// 単語がシステム辞書に存在するか、O(1) LRU キャッシュ参照＋予算期限制御で判定する。
     /// キャッシュミス時、`allow_cold_ffi == false` または予算超過で FFI を開始できない場合は `None` を返す。
     pub(crate) fn lookup_with_budget(
         &self,
@@ -448,9 +442,8 @@ impl SystemDictCache {
             return Some(false);
         }
 
-        // 読み取りロックで高速参照（ヒット時は 1 回のロック取得で完結）
-        if let Ok(guard) = self.cache.read()
-            && let Some(&res) = guard.map.get(word)
+        if let Ok(mut guard) = self.cache.lock()
+            && let Some(&res) = guard.get_borrowed(word)
         {
             return Some(res);
         }
@@ -462,17 +455,10 @@ impl SystemDictCache {
         let _fg = track_foreground.then(ForegroundWaiterGuard::new);
         let res = query_system_dict_definition_budgeted(word, ffi_deadline)?;
 
-        if let Ok(mut guard) = self.cache.write()
-            && !guard.map.contains_key(word)
+        if let Ok(mut guard) = self.cache.lock()
+            && let Err(val) = guard.update_if_present(word, res)
         {
-            while guard.map.len() >= MAX_CACHE_ENTRIES
-                && let Some(oldest) = guard.order.pop_front()
-            {
-                guard.map.remove(&oldest);
-            }
-            let key: Arc<str> = Arc::from(word);
-            guard.order.push_back(Arc::clone(&key));
-            guard.map.insert(key, res);
+            guard.insert_new(Arc::from(word), val);
         }
 
         Some(res)
@@ -591,7 +577,7 @@ fn is_annotated_or_in_dict_impl(
 }
 
 struct PrewarmState {
-    queue: Mutex<VecDeque<(String, Option<String>)>>,
+    queue: Mutex<std::collections::VecDeque<(String, Option<String>)>>,
     cvar: Condvar,
 }
 
@@ -599,7 +585,7 @@ fn global_prewarm_queue() -> &'static Arc<PrewarmState> {
     static QUEUE: OnceLock<Arc<PrewarmState>> = OnceLock::new();
     QUEUE.get_or_init(|| {
         let state = Arc::new(PrewarmState {
-            queue: Mutex::new(VecDeque::with_capacity(64)),
+            queue: Mutex::new(std::collections::VecDeque::with_capacity(64)),
             cvar: Condvar::new(),
         });
         let worker_state = Arc::clone(&state);
@@ -946,53 +932,282 @@ fn tokenize_to_hiragana_macos(word: &str) -> Option<String> {
     pure_kana_to_hiragana(word)
 }
 
-struct ReadingCacheInner {
-    map: HashMap<Arc<str>, Option<Arc<str>>>,
-    order: VecDeque<Arc<str>>,
-}
-
 struct ReadingCache {
-    capacity: usize,
-    cache: RwLock<ReadingCacheInner>,
+    cache: Mutex<LruCore<Arc<str>, Option<Arc<str>>>>,
 }
 
 impl ReadingCache {
     fn new(capacity: usize) -> Self {
         Self {
-            capacity,
-            cache: RwLock::new(ReadingCacheInner {
-                map: HashMap::with_capacity(capacity.min(2048)),
-                order: VecDeque::with_capacity(capacity.min(2048)),
-            }),
+            cache: Mutex::new(LruCore::new(capacity)),
         }
     }
 
     fn get(&self, word: &str) -> Option<Option<String>> {
-        let guard = self.cache.read().ok()?;
+        let mut guard = self.cache.lock().ok()?;
         guard
-            .map
-            .get(word)
+            .get_borrowed(word)
             .map(|opt| opt.as_deref().map(str::to_string))
     }
 
     fn insert(&self, word: &str, value: Option<&str>) {
-        if self.capacity == 0 {
-            return;
-        }
-        if let Ok(mut guard) = self.cache.write()
-            && !guard.map.contains_key(word)
+        let val = value.map(Arc::from);
+        if let Ok(mut guard) = self.cache.lock()
+            && let Err(v) = guard.update_if_present(word, val)
         {
-            while guard.map.len() >= self.capacity
-                && let Some(oldest) = guard.order.pop_front()
-            {
-                guard.map.remove(&oldest);
-            }
-            let key: Arc<str> = Arc::from(word);
-            let val = value.map(Arc::from);
-            guard.order.push_back(Arc::clone(&key));
-            guard.map.insert(key, val);
+            guard.insert_new(Arc::from(word), v);
         }
     }
+}
+
+/// 形態素分割において末尾に付着する助詞・助動詞・機能接尾語や記号トークンかを判定する。
+#[inline]
+fn is_trailing_function_or_punct_token(token: &str) -> bool {
+    if token.is_empty() {
+        return true;
+    }
+    // 句読点・記号のみ
+    if token.chars().all(|c| {
+        !crate::okuri::is_kanji(c)
+            && !('\u{3041}'..='\u{3096}').contains(&c)
+            && !('\u{30A1}'..='\u{30F6}').contains(&c)
+            && c != 'ー'
+            && !c.is_ascii_alphanumeric()
+    }) {
+        return true;
+    }
+    // 純平仮名の 1 文字付属語（を・が・に・へ・と・で・の・は・も・や・か・ね・よ・な・だ 等。敬語接頭辞「お」「ご」は除く）
+    if token.chars().all(|c| ('\u{3041}'..='\u{3096}').contains(&c)) {
+        let char_len = token.chars().count();
+        if char_len == 1 {
+            return !matches!(token, "お" | "ご");
+        }
+        return matches!(
+            token,
+            "から"
+                | "まで"
+                | "より"
+                | "だけ"
+                | "ほど"
+                | "くらい"
+                | "ぐらい"
+                | "など"
+                | "たち"
+                | "ずつ"
+                | "のみ"
+                | "さえ"
+                | "すら"
+                | "こそ"
+                | "でも"
+                | "とか"
+                | "なり"
+                | "たり"
+                | "だり"
+                | "です"
+                | "ます"
+                | "でした"
+                | "ました"
+                | "ない"
+                | "ぬ"
+        );
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+struct WordOnlyTokenizer(*mut std::ffi::c_void);
+
+#[cfg(target_os = "macos")]
+// SAFETY: WordOnlyTokenizer はグローバル Mutex の排他ロック下でのみアクセスされる。
+unsafe impl Send for WordOnlyTokenizer {}
+
+/// macOS の `CFStringTokenizer`（`ja_JP` 形態素分割）を用いて、単語または連文節フレーズを形態素トークン列に分割する。
+/// ローマ字転写属性を要求しない軽量設定により高速にトークン境界のみを取得する。
+#[cfg(target_os = "macos")]
+fn segment_japanese_tokens_macos(word: &str) -> Vec<String> {
+    static WORD_TOK_LOCK: OnceLock<Mutex<Option<WordOnlyTokenizer>>> = OnceLock::new();
+    let lock = WORD_TOK_LOCK.get_or_init(|| unsafe {
+        let ja_bytes = b"ja_JP";
+        let ja_str = CfRefGuard(ffi::CFStringCreateWithBytes(
+            std::ptr::null(),
+            ja_bytes.as_ptr(),
+            ja_bytes.len() as isize,
+            ffi::K_CF_STRING_ENCODING_UTF8,
+            0,
+        ));
+        if ja_str.0.is_null() {
+            return Mutex::new(None);
+        }
+        let locale = CfRefGuard(ffi::CFLocaleCreate(std::ptr::null(), ja_str.0));
+        if locale.0.is_null() {
+            return Mutex::new(None);
+        }
+        let empty_str = CfRefGuard(ffi::CFStringCreateWithBytes(
+            std::ptr::null(),
+            b"".as_ptr(),
+            0,
+            ffi::K_CF_STRING_ENCODING_UTF8,
+            0,
+        ));
+        if empty_str.0.is_null() {
+            return Mutex::new(None);
+        }
+        let tok = ffi::CFStringTokenizerCreate(
+            std::ptr::null(),
+            empty_str.0,
+            ffi::CFRange {
+                location: 0,
+                length: 0,
+            },
+            0, // kCFStringTokenizerUnitWord
+            locale.0,
+        );
+        if tok.is_null() {
+            return Mutex::new(None);
+        }
+        Mutex::new(Some(WordOnlyTokenizer(tok)))
+    });
+
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(state) = guard.as_ref() else {
+        return Vec::new();
+    };
+
+    unsafe {
+        let cf_str = CfRefGuard(ffi::CFStringCreateWithBytes(
+            std::ptr::null(),
+            word.as_ptr(),
+            word.len() as isize,
+            ffi::K_CF_STRING_ENCODING_UTF8,
+            0,
+        ));
+        if cf_str.0.is_null() {
+            return Vec::new();
+        }
+        let total_len = ffi::CFStringGetLength(cf_str.0);
+        if total_len <= 0 {
+            return Vec::new();
+        }
+        ffi::CFStringTokenizerSetString(
+            state.0,
+            cf_str.0,
+            ffi::CFRange {
+                location: 0,
+                length: total_len,
+            },
+        );
+
+        let mut tokens = Vec::new();
+        let mut stack_buf = [0u8; 256];
+
+        while ffi::CFStringTokenizerAdvanceToNextToken(state.0) != 0 {
+            let range = ffi::CFStringTokenizerGetCurrentTokenRange(state.0);
+            if range.location < 0 || range.length <= 0 {
+                continue;
+            }
+            let mut used: isize = 0;
+            let converted = ffi::CFStringGetBytes(
+                cf_str.0,
+                range,
+                ffi::K_CF_STRING_ENCODING_UTF8,
+                b'?',
+                0,
+                stack_buf.as_mut_ptr(),
+                stack_buf.len() as isize,
+                &mut used,
+            );
+            if converted == range.length
+                && used > 0
+                && let Ok(s) = std::str::from_utf8(&stack_buf[..(used as usize).min(stack_buf.len())])
+            {
+                tokens.push(s.to_string());
+            }
+        }
+        tokens
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn segment_japanese_tokens_macos(word: &str) -> Vec<String> {
+    vec![word.to_string()]
+}
+
+/// 形態素トークン列から、日本語の右主辞規則（Right-hand Head Rule）に従って
+/// 文脈共起照合用の主辞（ヘッド名詞・自立語）候補リストを優先順（特異度の高い順）で構築する。
+/// 単一形態素で分割されなかった語（例: 「皮肉」「克服」）からは一切部分文字列を生成せず、誤爆を完全に防ぐ。
+fn extract_head_candidates_from_tokens(word: &str, tokens: &[String]) -> Vec<Arc<str>> {
+    if tokens.len() <= 1 {
+        return Vec::new();
+    }
+
+    // 末尾の助詞・機能語・記号トークンをスキップして主辞トークン位置を特定
+    let mut head_idx_opt = None;
+    for idx in (0..tokens.len()).rev() {
+        if !is_trailing_function_or_punct_token(&tokens[idx]) {
+            head_idx_opt = Some(idx);
+            break;
+        }
+    }
+    let Some(head_idx) = head_idx_opt else {
+        return Vec::new();
+    };
+
+    let head = tokens[head_idx].as_str();
+    if head.is_empty() || head == word {
+        return Vec::new();
+    }
+
+    let mut out: Vec<Arc<str>> = Vec::with_capacity(2);
+
+    // 直前トークンが機能語でない場合（例: ["熱い", "生", "ビール", "を"] や ["熱い", "お", "茶", "を"]）、
+    // より具体的な複合語（"生ビール", "お茶"）を第1候補、主辞単体（"ビール", "茶"）を第2候補とする
+    if head_idx >= 1 {
+        let prev = tokens[head_idx - 1].as_str();
+        if !prev.is_empty() && !is_trailing_function_or_punct_token(prev) {
+            let mut combined = String::with_capacity(prev.len() + head.len());
+            combined.push_str(prev);
+            combined.push_str(head);
+            if combined != word {
+                out.push(Arc::from(combined));
+            }
+        }
+    }
+
+    out.push(Arc::from(head));
+    out
+}
+
+type MorphFallbackList = Arc<[Arc<str>]>;
+type MorphLruMap = LruCore<Arc<str>, MorphFallbackList>;
+
+/// 確定単語（複合語・連体修飾・助詞付きフレーズ等、例: `"鶏むね肉"`, `"腕時計"`, `"高速バスに"`, `"デジタルカメラ"`）を
+/// 形態素解析して文脈共起フォールバック候補（例: `["肉"]`, `["時計"]`, `["高速バス", "バス"]`, `["カメラ"]`）を返す。
+/// 結果はプロセス内 LRU キャッシュ（4,096 件）に保持され、2 回目以降は FFI なしの $O(1)$ で即返却される。
+pub fn morphological_context_fallbacks(word: &str) -> MorphFallbackList {
+    const MAX_MORPH_CACHE: usize = 4_096;
+    static MORPH_CACHE: OnceLock<Mutex<MorphLruMap>> = OnceLock::new();
+
+    if word.chars().count() < 2 || word.len() > 128 {
+        return Arc::from([]);
+    }
+
+    let cache = MORPH_CACHE.get_or_init(|| Mutex::new(LruCore::new(MAX_MORPH_CACHE)));
+    if let Ok(mut guard) = cache.lock()
+        && let Some(cached) = guard.get_borrowed(word)
+    {
+        return Arc::clone(cached);
+    }
+
+    let tokens = run_sync_ffi(|| segment_japanese_tokens_macos(word));
+    let cands: Arc<[Arc<str>]> = Arc::from(extract_head_candidates_from_tokens(word, &tokens));
+
+    if let Ok(mut guard) = cache.lock()
+        && let Err(v) = guard.update_if_present(word, Arc::clone(&cands))
+    {
+        guard.insert_new(Arc::from(word), v);
+    }
+
+    cands
 }
 
 /// 送りなし単語（漢字熟語・カタカナ語・複合語、例: `"主治医"`, `"広葉樹"`, `"銀メダル"`, `"パーカー"`）から
@@ -1219,15 +1434,15 @@ mod tests {
         );
         assert_eq!(infer_hiragana_reading("うさぎ").as_deref(), Some("うさぎ"));
 
-        // ReadingCache の FIFO 退去検証（容量 2 で 3 件目挿入時に最古キーが退去される）
+        // ReadingCache の真の LRU 退去検証（容量 2 で A を再参照後 C を挿入すると、未参照の B が退去され A が残る）
         let rc = ReadingCache::new(2);
         rc.insert("A", Some("えー"));
         rc.insert("B", None);
-        assert_eq!(rc.get("A"), Some(Some("えー".to_string())));
         assert_eq!(rc.get("B"), Some(None));
+        assert_eq!(rc.get("A"), Some(Some("えー".to_string()))); // A が最新アクセスに昇格
         rc.insert("C", Some("しー"));
-        assert_eq!(rc.get("A"), None);
-        assert_eq!(rc.get("B"), Some(None));
+        assert_eq!(rc.get("A"), Some(Some("えー".to_string())));
+        assert_eq!(rc.get("B"), None);
         assert_eq!(rc.get("C"), Some(Some("しー".to_string())));
 
         // 除外対象（1文字、ASCII含み、送りあり用言）
@@ -1279,5 +1494,38 @@ mod tests {
                 Some("ぬかどこ")
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_morphological_context_fallbacks() {
+        // 複合語・連体修飾・助詞付きフレーズから主辞（ヘッド名詞）が抽出されること
+        let tori = morphological_context_fallbacks("鶏むね肉");
+        assert!(tori.iter().any(|s| s.as_ref() == "肉"), "got: {tori:?}");
+
+        let ude = morphological_context_fallbacks("腕時計");
+        assert!(ude.iter().any(|s| s.as_ref() == "時計"), "got: {ude:?}");
+
+        let cam = morphological_context_fallbacks("デジタルカメラ");
+        assert!(cam.iter().any(|s| s.as_ref() == "カメラ"), "got: {cam:?}");
+
+        let bus = morphological_context_fallbacks("高速バスに");
+        assert!(bus.iter().any(|s| s.as_ref() == "バス"), "got: {bus:?}");
+
+        let photo = morphological_context_fallbacks("家族の写真");
+        assert_eq!(
+            photo.iter().map(|s| s.as_ref()).collect::<Vec<_>>(),
+            vec!["写真"]
+        );
+
+        let tea = morphological_context_fallbacks("熱いお茶を");
+        assert_eq!(
+            tea.iter().map(|s| s.as_ref()).collect::<Vec<_>>(),
+            vec!["お茶", "茶"]
+        );
+
+        // 単一形態素の熟語（「皮肉」「克服」）は誤分割されず空スライスを返すこと（誤爆防止）
+        assert!(morphological_context_fallbacks("皮肉").is_empty());
+        assert!(morphological_context_fallbacks("克服").is_empty());
     }
 }
