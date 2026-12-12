@@ -213,7 +213,9 @@ impl FrequencyPredictor {
     }
 
     /// macSKK などのユーザー辞書 (skk-jisyo.utf8) をパースし、
-    /// 候補の順番に応じたスコアを frequencies にインポート（最大値で冪等更新）する。
+    /// 候補の順番に応じたスコアを frequencies にインポートする。
+    /// 辞書に現存する見出し語は最新の候補順（N, N-1, ..., 1）で上書き再構築して同点潰れを防ぎ、
+    /// 辞書に現れない（ユーザー辞書から削除済みの）見出し語の履歴は保持する。
     /// 送りありブロック（例: `きr /[る/着/切/伐/]/[り/切/]/`）も正確にパースし、
     /// `"[る"` や `"]"` などの不要記号の混入を完全に防止する。
     /// context_frequencies が空の場合はデフォルトプリセットも自動注入する。
@@ -222,6 +224,7 @@ impl FrequencyPredictor {
         let content = String::from_utf8(bytes)?;
         self.reload_raw_if_exists()?;
 
+        let mut seen_midashi: FxHashSet<String> = FxHashSet::default();
         for line in content.lines() {
             let line = line.trim();
             // コメント行や空行はスキップ
@@ -246,12 +249,15 @@ impl FrequencyPredictor {
                 continue;
             }
 
+            let is_first_in_file = seen_midashi.insert(midashi.to_string());
             let entry = self.frequencies.entry(midashi.to_string()).or_default();
+            if is_first_in_file {
+                // 現存する見出し語は過去の max による同点潰れ・順位固定を防ぎ、最新の候補順で再構築する。
+                entry.clear();
+            }
 
             // 順番に応じてスコアを付与 (先頭ほど高い)
             // 候補がN個の場合、1番目=N点, 2番目=N-1点, ..., N番目=1点
-            // 定期インポート（毎時）でスコアが際限なく膨らみ文脈スコアを上回らないよう、
-            // 加算ではなく最大値で更新する（冪等）。ユーザー辞書から消えたエントリのスコアは保持される。
             let total_cands = candidates.len() as u64;
             for (idx, cand_text) in candidates.iter().enumerate() {
                 let score = total_cands.saturating_sub(idx as u64);
@@ -438,9 +444,10 @@ impl FrequencyPredictor {
     }
 
     /// 借用スライス (&str) を対象に、アロケーションなしで候補を並び替える。
+    /// 優先階層は `文脈共起スコア > 個人頻度 (frequencies) > システム辞書/注釈・形状ボーナス > 元の候補順`。
     /// annotation_priority が true の場合、macOS システム辞書（大辞林等）の掲載語
     /// または SKK 注釈付き単語にボーナススコア（100点）を加算し、さらに送りなし見出しでは
-    /// 送り仮名・助詞が混入していない純粋な送りなし候補に形状ボーナス（20点）を加算して総合順位を決定する。
+    /// 送り仮名・助詞が混入していない純粋な送りなし候補に形状ボーナス（20点）を加算する。
     pub fn rank_candidates_borrowed<'a, S: AsRef<str>>(
         &self,
         context: &[S],
@@ -533,7 +540,11 @@ impl FrequencyPredictor {
         let is_okuri = parsed_okuri.is_some();
 
         let mut skipped_cold: Vec<&'a str> = Vec::new();
-        let mut indexed_cands: Vec<(usize, &'a str, u64)> = Vec::with_capacity(candidates.len());
+        // (元インデックス, 候補文字列, (文脈共起スコア, 個人頻度スコア, システム辞書/注釈・形状スコア))
+        // 優先階層を厳密に「文脈一致 > ユーザー辞書・個人頻度 > システム辞書・注釈 > 元順」とすることで、
+        // 非文脈時はユーザー辞書順が注釈ボーナスに逆転されず、文脈一致時は必ず文脈候補が先頭になる。
+        let mut indexed_cands: Vec<(usize, &'a str, (u64, u64, u64))> =
+            Vec::with_capacity(candidates.len());
         let mut context_matched = false;
 
         for (idx, &cand) in candidates.iter().enumerate() {
@@ -582,13 +593,13 @@ impl FrequencyPredictor {
                 0
             };
 
-            let total_score = annotation_score
-                .saturating_add(global_count)
-                .saturating_add(context_score.saturating_mul(10));
-            indexed_cands.push((idx, cand, total_score));
+            indexed_cands.push((idx, cand, (context_score, global_count, annotation_score)));
         }
 
-        if indexed_cands.iter().all(|(_, _, score)| *score == 0) {
+        if indexed_cands
+            .iter()
+            .all(|(_, _, score)| *score == (0, 0, 0))
+        {
             return (candidates.to_vec(), skipped_cold, false);
         }
 
@@ -1400,6 +1411,92 @@ mod tests {
                 .unwrap_or(0),
             3
         );
+    }
+
+    #[test]
+    fn test_import_from_skk_dict_updates_latest_order_and_preserves_removed_entries() {
+        use std::io::Write;
+        use tempfile::NamedTempFile;
+
+        let json_file = NamedTempFile::new().unwrap();
+
+        // 1 回目の辞書: きr = 切/着/伐、あい = 愛/相
+        let mut dict1 = NamedTempFile::new().unwrap();
+        writeln!(dict1, "きr /[る/切/着/伐/]/").unwrap();
+        writeln!(dict1, "あい /愛/相/").unwrap();
+
+        let mut predictor = FrequencyPredictor::new(Some(json_file.path().to_path_buf()));
+        predictor.import_from_skk_dict(dict1.path()).unwrap();
+        assert_eq!(predictor.frequencies["あい"]["愛"], 2);
+        assert_eq!(predictor.frequencies["あい"]["相"], 1);
+
+        // 2 回目の辞書: きr は除外、あい は 相/愛 へ順位逆転
+        let mut dict2 = NamedTempFile::new().unwrap();
+        writeln!(dict2, "あい /相/愛/").unwrap();
+
+        let mut predictor2 = FrequencyPredictor::new(Some(json_file.path().to_path_buf()));
+        predictor2.import_from_skk_dict(dict2.path()).unwrap();
+
+        // 現存する「あい」は過去の max で同点にならず最新の 相=2, 愛=1 へ更新されること
+        assert_eq!(predictor2.frequencies["あい"]["相"], 2);
+        assert_eq!(predictor2.frequencies["あい"]["愛"], 1);
+        // 辞書から除外された「きr」のスコアは消えずに保持されること
+        assert_eq!(predictor2.frequencies["きr"]["切"], 3);
+        assert_eq!(predictor2.frequencies["きr"]["着"], 2);
+        assert_eq!(predictor2.frequencies["きr"]["伐"], 1);
+    }
+
+    #[test]
+    fn test_ranking_hierarchy_context_beats_user_freq_beats_annotation() {
+        let mut predictor = FrequencyPredictor::new(None);
+        // ユーザー辞書順: 「謎造語ユーザー語」=3 > 「時間」=2 > 「時間;注釈」等
+        // 非文脈時はシステム辞書・注釈ボーナス（100点）があってもユーザー辞書順が最優先で維持されること
+        predictor.frequencies.insert("きr".to_string(), {
+            let mut m = HashMap::new();
+            m.insert("着".to_string(), 3);
+            m.insert("切".to_string(), 2);
+            m.insert("伐".to_string(), 1);
+            m
+        });
+        predictor.frequencies.insert("てすと".to_string(), {
+            let mut m = HashMap::new();
+            m.insert("謎造語xyz".to_string(), 2);
+            m.insert("時間".to_string(), 1);
+            m
+        });
+        predictor.context_frequencies.insert("肉".to_string(), {
+            let mut m = HashMap::new();
+            m.insert("切る".to_string(), 10);
+            m
+        });
+        predictor.expand_aliases();
+
+        // 1. 非文脈時: 注釈・システム辞書掲載の有無にかかわらずユーザー辞書順（着 > 切 > 伐）を再現
+        let ranked_no_ctx = predictor.rank_candidates_with_annotation(
+            &[] as &[String],
+            "きr",
+            &["伐;注釈".to_string(), "切;注釈".to_string(), "着".to_string()],
+            true,
+        );
+        assert_eq!(ranked_no_ctx, vec!["着", "切;注釈", "伐;注釈"]);
+
+        // ユーザー辞書 1 位の未掲載語も、辞書掲載語（2 位）より上位を維持すること
+        let ranked_user_custom = predictor.rank_candidates_with_annotation(
+            &[] as &[String],
+            "てすと",
+            &["東京".to_string(), "時間".to_string(), "謎造語xyz".to_string()],
+            true,
+        );
+        assert_eq!(ranked_user_custom, vec!["謎造語xyz", "時間", "東京"]);
+
+        // 2. 文脈一致時: ユーザー辞書 1 位の「着」より文脈候補「切」が確実に第 1 候補になること
+        let ranked_niku = predictor.rank_candidates_with_annotation(
+            &["肉".to_string()],
+            "きr",
+            &["着".to_string(), "切;注釈".to_string(), "伐".to_string()],
+            true,
+        );
+        assert_eq!(ranked_niku[0], "切;注釈");
     }
 
     #[test]

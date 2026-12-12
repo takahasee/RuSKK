@@ -90,7 +90,7 @@
 - **ユーザー辞書の学習による上書き対策（2026-10-04）**:
   - macSKK の候補順は「ユーザー辞書 → 日付変換 → ファイル辞書 → skkserv」で固定（`UserDict+Snapshot.swift` の `localCandidates` / `referDicts`、重複は先勝ち `mergeCandidates`）。skkserv 設定の `saveToUserDict = 1` だと RuSKKserv の候補を選ぶたびにユーザー辞書へ書き込まれ、以後その順序が文脈予測を常に上書きしていた。
   - 対処: macSKK の skkserv 設定「変換履歴をユーザー辞書に保存」をオフにし、ユーザー辞書を空にした（単語登録は引き続き保存・最優先表示される）。旧ユーザー辞書の並び順は `import-user-dict` で `frequencies` に取り込み、語彙は yaskkserv2 辞書に統合。バックアップ: `backup/backup-20261004/`。
-  - `import_from_skk_dict` はスコアを `max` で更新する冪等処理（旧実装は毎時 `+=` で際限なく膨らみ、文脈スコア ×10 を上回る恐れがあった）。
+  - `import_from_skk_dict` は定期インポートでのスコア肥大化を防止（2026-10-04 に `max` 冪等更新を導入し、その後 2026-12-10 に現存見出し語の最新候補順再構築＋削除済み見出し語履歴保持へ改善）。
 - **yaskkserv2 辞書再構築の注意**:
   - `yaskkserv2_make_dictionary` は同一見出し語が複数辞書にあると**先に指定した辞書のエントリのみ**を採用する。ユーザー辞書は必ず先頭に指定する。
   - yaskkserv2 は自身でデーモン化するため `launchctl kickstart -k` では旧プロセスが残り旧辞書を掴み続ける。旧プロセスを `kill` してから kickstart する。
@@ -174,6 +174,9 @@
   - 見出し語補完 (`opcode 4`) 用の `CompletionCache` (1,024 件) および `Strict Okuri` 送りあり辞書プローブ用の `OkuriProbeCache` (2,048 件) を `LookupCache` 内に統合し、`SIGHUP` リロード時に一括クリアされるゼロレイテンシ応答を実現。
 - **形態素解析 (`CFStringTokenizer`) を用いた複合語・連文節の右主辞文脈フォールバック (`src/system_dict.rs`, `src/frequency.rs`, `src/proxy.rs`)**:
   - 直前確定単語が `context_frequencies` に完全一致しない複合語・修飾句・助詞付きフレーズ（例: `鶏むね肉`、`腕時計`、`デジタルカメラ`、`高速バスに`、`市立病院`）であっても、macOS `CFStringTokenizer` (`ja_JP`) で形態素分割（LRU キャッシュ 4,096 件付き）して右主辞（`肉`、`時計`、`カメラ`、`バス`、`病院`）へフォールバック照合・キャッシュキー集約を行う機能を追加。単一形態素語（`皮肉`、`克服` 等）は分割しないため誤爆しない。
+- **優先階層ランキングとユーザー辞書インポート改善 (`src/frequency.rs`)**:
+  - `rank_candidates_borrowed_detailed` の順位比較を合計点から厳密な優先階層タプル `(context_score, global_count, annotation_score)`（文脈共起 > 個人頻度 > システム辞書・注釈/形状 > 元の候補順）へ刷新し、非文脈時はユーザー辞書の学習順位が注釈ボーナス（100点）に逆転されず、文脈一致時は必ず文脈候補が第1候補になるようにした。
+  - `import_from_skk_dict` は辞書に現存する見出し語のみ最新候補順（`N, N-1, ..., 1`）で上書き再構築し、過去の `max` 更新による同点タイ・順位固定を解消（辞書から削除された見出し語の履歴は保持）。
 - **LaunchAgent 権限・非ブロッキング起動と macSKK End-to-End UTF-8 設定 (`launchd/`, `scripts/`)**:
   - 全 LaunchAgent plist に `Umask = 63` (`0077`) を設定。`scripts/wait-and-run-ruskkserv.sh` を `0.2` 秒周期ポーリング化し、`azooKey` GUI 未起動時でも `yaskkserv2` 起動後にブロックせず `ruskkserv` を起動するよう改善。macSKK の `skkserv.requestEncoding = 4` (UTF-8) と `saveToUserDict = false` により End-to-End UTF-8 ゼロコピー通信と文脈ソート保護を確立。
 
@@ -201,7 +204,7 @@
 
 ```sh
 cargo build --release  # ./target/release/ruskkserv
-- **テスト**: `cargo test`（全 101 件のユニット・結合テスト合格）
+cargo test             # ユニットテスト & 結合テスト（全 103 件合格）
 cargo clippy           # 警告 0 件確認済み
 ./scripts/install-launchd.sh status  # 稼働状況確認
 ```
