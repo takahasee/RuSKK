@@ -4017,3 +4017,142 @@ async fn test_proxy_morphological_context_and_completion_okuri_caches() {
     proxy_handle.abort();
     yaskk_handle.abort();
 }
+
+/// 超長大見出し語（> 512B）による並列増幅 DoS 遮断および文脈世代メモ（predictor 更新追従）の結合テスト
+#[tokio::test]
+async fn test_proxy_rejects_oversized_midashi_without_upstream_amplification_and_refreshes_context_generation()
+ {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let upstream_queries = Arc::new(AtomicUsize::new(0));
+    let upstream_queries_srv = Arc::clone(&upstream_queries);
+
+    let upstream_handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = upstream_listener.accept().await {
+            let counter = Arc::clone(&upstream_queries_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                while let Ok(n) = stream.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let req = &buf[..n];
+                    if !req.starts_with("1あ ".as_bytes()) && !req.starts_with(b"4") {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if req.starts_with("1みとうろくご ".as_bytes()) {
+                        let _ = stream.write_all("1/独自文脈語/\n".as_bytes()).await;
+                    } else if req.starts_with("1きr ".as_bytes()) {
+                        let _ = stream.write_all("1/着/切/伐/\n".as_bytes()).await;
+                    } else {
+                        let _ = stream.write_all(b"4\n").await;
+                    }
+                }
+            });
+        }
+    });
+
+    let mut predictor = FrequencyPredictor::new(None);
+    predictor.expand_aliases();
+    let shared_predictor: SharedPredictor = Arc::new(RwLock::new(predictor));
+    let lookup_cache = Arc::new(ruskkserv::cache::LookupCache::default());
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    drop(proxy_listener);
+
+    let proxy = Proxy {
+        listen: proxy_addr.to_string(),
+        azookey: Backend::new(
+            "azoo-mock",
+            upstream_addr,
+            UpstreamEncoding::Utf8,
+            Duration::from_secs(1),
+        ),
+        yaskkserv2: Backend::new(
+            "yaskk-mock",
+            upstream_addr,
+            UpstreamEncoding::Utf8,
+            Duration::from_secs(1),
+        ),
+        backend_order: BackendOrder::Yaskkserv2First,
+        predictor: Arc::clone(&shared_predictor),
+        lookup_cache: Arc::clone(&lookup_cache),
+        okuri_expansion: true,
+        context_ranking: true,
+        annotation_priority: false,
+    };
+
+    let proxy_handle = tokio::spawn(async move {
+        let _ = proxy.run().await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    let mut buf = [0u8; 512];
+
+    // 1. 512 バイト超の送りあり見出し・補完を送ってもバックエンドへ一切転送されず即 `4\n` が返り、接続も維持されること
+    let before = upstream_queries.load(Ordering::SeqCst);
+    let huge_stem = "あ".repeat(200); // 600 bytes > 512
+    client
+        .write_all(format!("1{huge_stem}k \n").as_bytes())
+        .await
+        .unwrap();
+    let n = client.read(&mut buf).await.unwrap();
+    assert_eq!(&buf[..n], b"4\n");
+
+    client
+        .write_all(format!("4{huge_stem} \n").as_bytes())
+        .await
+        .unwrap();
+    let n = client.read(&mut buf).await.unwrap();
+    assert_eq!(&buf[..n], b"4\n");
+    assert_eq!(upstream_queries.load(Ordering::SeqCst), before);
+
+    // 2. Host コマンドの応答フォーマット検証
+    client.write_all(b"3 \n").await.unwrap();
+    let n = client.read(&mut buf).await.unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&buf[..n]),
+        format!("ruskkserv/{proxy_addr}: ")
+    );
+
+    // 3. 未登録の文脈語「独自文脈語」を確定後、`1きr ` は元の順序（着/切/伐）となり文脈メモが `None` になるが、
+    //    その直後に predictor がホットリロード（generation 更新）されて「独自文脈語 -> 伐」が追加されると、
+    //    古いメモが無効化されて即座に「伐」が第1候補に昇格すること
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    client
+        .write_all("1みとうろくご \n".as_bytes())
+        .await
+        .unwrap();
+    let n = client.read(&mut buf).await.unwrap();
+    assert_eq!(String::from_utf8_lossy(&buf[..n]), "1/独自文脈語/\n");
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    client.write_all("1きr \n".as_bytes()).await.unwrap();
+    let n = client.read(&mut buf).await.unwrap();
+    assert_eq!(String::from_utf8_lossy(&buf[..n]), "1/着/切/伐/\n");
+
+    // predictor ホットリロードを模擬（新ルール追加 + expand_aliases で generation 更新 + キャッシュクリア）
+    {
+        let mut guard = shared_predictor.write().unwrap();
+        guard
+            .context_frequencies
+            .entry("独自文脈語".to_string())
+            .or_default()
+            .insert("伐る".to_string(), 10);
+        guard.expand_aliases();
+    }
+    lookup_cache.clear();
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    client.write_all("1きr \n".as_bytes()).await.unwrap();
+    let n = client.read(&mut buf).await.unwrap();
+    assert_eq!(String::from_utf8_lossy(&buf[..n]), "1/伐/着/切/\n");
+
+    drop(client);
+    proxy_handle.abort();
+    upstream_handle.abort();
+}

@@ -178,6 +178,9 @@ where
     }
 }
 
+/// FFI 照会を行う単語の最大バイト長（国語辞典・読み推定対象外の異常長文字列を事前に遮断）
+const MAX_SYSTEM_DICT_WORD_BYTES: usize = 256;
+
 /// 予算期限内に FFI ロックを取得できた場合のみ macOS システム辞書を照会する。
 /// ロック待機で期限超過した場合は `None` を返し、キャッシュ未登録のままスキップを通知する。
 #[cfg(target_os = "macos")]
@@ -185,7 +188,7 @@ fn query_system_dict_definition_budgeted(
     word: &str,
     ffi_deadline: Option<std::time::Instant>,
 ) -> Option<bool> {
-    if word.is_empty() {
+    if word.is_empty() || word.len() > MAX_SYSTEM_DICT_WORD_BYTES {
         return Some(false);
     }
     run_sync_ffi(|| {
@@ -438,7 +441,7 @@ impl SystemDictCache {
         ffi_deadline: Option<std::time::Instant>,
         track_foreground: bool,
     ) -> Option<bool> {
-        if word.is_empty() {
+        if word.is_empty() || word.len() > MAX_SYSTEM_DICT_WORD_BYTES {
             return Some(false);
         }
 
@@ -455,10 +458,8 @@ impl SystemDictCache {
         let _fg = track_foreground.then(ForegroundWaiterGuard::new);
         let res = query_system_dict_definition_budgeted(word, ffi_deadline)?;
 
-        if let Ok(mut guard) = self.cache.lock()
-            && let Err(val) = guard.update_if_present(word, res)
-        {
-            guard.insert_new(Arc::from(word), val);
+        if let Ok(mut guard) = self.cache.lock() {
+            guard.upsert_with(word, res, || Arc::from(word));
         }
 
         Some(res)
@@ -706,6 +707,7 @@ fn known_compound_reading_override(word: &str) -> Option<&'static str> {
 struct ReusableTokenizer {
     tokenizer: *mut std::ffi::c_void,
     transform_latin_hira: ffi::CFStringRef,
+    empty_str: ffi::CFStringRef,
 }
 
 #[cfg(target_os = "macos")]
@@ -796,19 +798,19 @@ fn tokenize_to_hiragana_macos_raw(word: &str) -> Option<String> {
             if locale.0.is_null() {
                 return Mutex::new(None);
             }
-            let empty_str = CfRefGuard(ffi::CFStringCreateWithBytes(
+            let empty_str = ffi::CFStringCreateWithBytes(
                 std::ptr::null(),
                 b"".as_ptr(),
                 0,
                 ffi::K_CF_STRING_ENCODING_UTF8,
                 0,
-            ));
-            if empty_str.0.is_null() {
+            );
+            if empty_str.is_null() {
                 return Mutex::new(None);
             }
             let tok = ffi::CFStringTokenizerCreate(
                 std::ptr::null(),
-                empty_str.0,
+                empty_str,
                 ffi::CFRange {
                     location: 0,
                     length: 0,
@@ -817,6 +819,7 @@ fn tokenize_to_hiragana_macos_raw(word: &str) -> Option<String> {
                 locale.0,
             );
             if tok.is_null() {
+                ffi::CFRelease(empty_str);
                 return Mutex::new(None);
             }
 
@@ -830,12 +833,14 @@ fn tokenize_to_hiragana_macos_raw(word: &str) -> Option<String> {
             );
             if tx_str.is_null() {
                 ffi::CFRelease(tok);
+                ffi::CFRelease(empty_str);
                 return Mutex::new(None);
             }
 
             Mutex::new(Some(ReusableTokenizer {
                 tokenizer: tok,
                 transform_latin_hira: tx_str,
+                empty_str,
             }))
         }
     });
@@ -859,6 +864,23 @@ fn tokenize_to_hiragana_macos_raw(word: &str) -> Option<String> {
             length: ffi::CFStringGetLength(cf_str.0),
         };
         ffi::CFStringTokenizerSetString(state.tokenizer, cf_str.0, range);
+        struct ResetTokenizer<'a>(&'a ReusableTokenizer);
+        impl Drop for ResetTokenizer<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                unsafe {
+                    ffi::CFStringTokenizerSetString(
+                        self.0.tokenizer,
+                        self.0.empty_str,
+                        ffi::CFRange {
+                            location: 0,
+                            length: 0,
+                        },
+                    );
+                }
+            }
+        }
+        let _reset = ResetTokenizer(state);
 
         let mut out = String::with_capacity(word.len() * 2);
         let mut buf = [0u8; 256];
@@ -951,11 +973,12 @@ impl ReadingCache {
     }
 
     fn insert(&self, word: &str, value: Option<&str>) {
+        if word.len() > MAX_SYSTEM_DICT_WORD_BYTES {
+            return;
+        }
         let val = value.map(Arc::from);
-        if let Ok(mut guard) = self.cache.lock()
-            && let Err(v) = guard.update_if_present(word, val)
-        {
-            guard.insert_new(Arc::from(word), v);
+        if let Ok(mut guard) = self.cache.lock() {
+            guard.upsert_with(word, val, || Arc::from(word));
         }
     }
 }
@@ -1015,16 +1038,23 @@ fn is_trailing_function_or_punct_token(token: &str) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-struct WordOnlyTokenizer(*mut std::ffi::c_void);
+struct WordOnlyTokenizer {
+    tokenizer: *mut std::ffi::c_void,
+    empty_str: ffi::CFStringRef,
+}
 
 #[cfg(target_os = "macos")]
 // SAFETY: WordOnlyTokenizer はグローバル Mutex の排他ロック下でのみアクセスされる。
 unsafe impl Send for WordOnlyTokenizer {}
 
-/// macOS の `CFStringTokenizer`（`ja_JP` 形態素分割）を用いて、単語または連文節フレーズを形態素トークン列に分割する。
-/// ローマ字転写属性を要求しない軽量設定により高速にトークン境界のみを取得する。
+/// macOS の `CFStringTokenizer`（`ja_JP` 形態素分割）を用いて、単語または連文節フレーズ（最大 128 バイト）を
+/// ヒープ確保ゼロで元の `&str` スライス列に分割し、主辞候補を構築する。
 #[cfg(target_os = "macos")]
-fn segment_japanese_tokens_macos(word: &str) -> Vec<String> {
+fn segment_and_extract_heads_macos(word: &str) -> Vec<Arc<str>> {
+    if word.is_empty() || word.len() > 128 {
+        return Vec::new();
+    }
+
     static WORD_TOK_LOCK: OnceLock<Mutex<Option<WordOnlyTokenizer>>> = OnceLock::new();
     let lock = WORD_TOK_LOCK.get_or_init(|| unsafe {
         let ja_bytes = b"ja_JP";
@@ -1042,19 +1072,19 @@ fn segment_japanese_tokens_macos(word: &str) -> Vec<String> {
         if locale.0.is_null() {
             return Mutex::new(None);
         }
-        let empty_str = CfRefGuard(ffi::CFStringCreateWithBytes(
+        let empty_str = ffi::CFStringCreateWithBytes(
             std::ptr::null(),
             b"".as_ptr(),
             0,
             ffi::K_CF_STRING_ENCODING_UTF8,
             0,
-        ));
-        if empty_str.0.is_null() {
+        );
+        if empty_str.is_null() {
             return Mutex::new(None);
         }
         let tok = ffi::CFStringTokenizerCreate(
             std::ptr::null(),
-            empty_str.0,
+            empty_str,
             ffi::CFRange {
                 location: 0,
                 length: 0,
@@ -1063,73 +1093,99 @@ fn segment_japanese_tokens_macos(word: &str) -> Vec<String> {
             locale.0,
         );
         if tok.is_null() {
+            ffi::CFRelease(empty_str);
             return Mutex::new(None);
         }
-        Mutex::new(Some(WordOnlyTokenizer(tok)))
+        Mutex::new(Some(WordOnlyTokenizer {
+            tokenizer: tok,
+            empty_str,
+        }))
     });
 
-    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(state) = guard.as_ref() else {
-        return Vec::new();
-    };
-
-    unsafe {
-        let cf_str = CfRefGuard(ffi::CFStringCreateWithBytes(
-            std::ptr::null(),
-            word.as_ptr(),
-            word.len() as isize,
-            ffi::K_CF_STRING_ENCODING_UTF8,
-            0,
-        ));
-        if cf_str.0.is_null() {
-            return Vec::new();
-        }
-        let total_len = ffi::CFStringGetLength(cf_str.0);
-        if total_len <= 0 {
-            return Vec::new();
-        }
-        ffi::CFStringTokenizerSetString(
-            state.0,
-            cf_str.0,
-            ffi::CFRange {
-                location: 0,
-                length: total_len,
-            },
-        );
-
-        let mut tokens = Vec::new();
-        let mut stack_buf = [0u8; 256];
-
-        while ffi::CFStringTokenizerAdvanceToNextToken(state.0) != 0 {
-            let range = ffi::CFStringTokenizerGetCurrentTokenRange(state.0);
-            if range.location < 0 || range.length <= 0 {
-                continue;
-            }
-            let mut used: isize = 0;
-            let converted = ffi::CFStringGetBytes(
-                cf_str.0,
-                range,
-                ffi::K_CF_STRING_ENCODING_UTF8,
-                b'?',
-                0,
-                stack_buf.as_mut_ptr(),
-                stack_buf.len() as isize,
-                &mut used,
-            );
-            if converted == range.length
-                && used > 0
-                && let Ok(s) = std::str::from_utf8(&stack_buf[..(used as usize).min(stack_buf.len())])
-            {
-                tokens.push(s.to_string());
-            }
-        }
-        tokens
+    // UTF-16 コード単位オフセット -> UTF-8 バイト境界テーブルをスタック上で構築し、
+    // トークンごとの CFStringGetBytes FFI 呼び出しおよび String ヒープ確保を完全排除する
+    let mut utf16_to_utf8 = [0xFFu8; 129];
+    let mut u16_total = 0usize;
+    for (byte_idx, ch) in word.char_indices() {
+        utf16_to_utf8[u16_total] = byte_idx as u8;
+        u16_total += ch.len_utf16();
     }
+    utf16_to_utf8[u16_total] = word.len() as u8;
+
+    let mut tokens = [""; 128];
+    let mut token_len = 0usize;
+
+    {
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = guard.as_ref() else {
+            return Vec::new();
+        };
+
+        unsafe {
+            let cf_str = CfRefGuard(ffi::CFStringCreateWithBytes(
+                std::ptr::null(),
+                word.as_ptr(),
+                word.len() as isize,
+                ffi::K_CF_STRING_ENCODING_UTF8,
+                0,
+            ));
+            if cf_str.0.is_null() {
+                return Vec::new();
+            }
+            let total_len = ffi::CFStringGetLength(cf_str.0);
+            if total_len <= 0 || (total_len as usize) != u16_total {
+                return Vec::new();
+            }
+            ffi::CFStringTokenizerSetString(
+                state.tokenizer,
+                cf_str.0,
+                ffi::CFRange {
+                    location: 0,
+                    length: total_len,
+                },
+            );
+
+            while token_len < tokens.len()
+                && ffi::CFStringTokenizerAdvanceToNextToken(state.tokenizer) != 0
+            {
+                let range = ffi::CFStringTokenizerGetCurrentTokenRange(state.tokenizer);
+                if range.location < 0 || range.length <= 0 {
+                    continue;
+                }
+                let start_u16 = range.location as usize;
+                let end_u16 = start_u16.saturating_add(range.length as usize);
+                if end_u16 <= u16_total {
+                    let start_b = utf16_to_utf8[start_u16] as usize;
+                    let end_b = utf16_to_utf8[end_u16] as usize;
+                    if start_b < end_b
+                        && end_b <= word.len()
+                        && word.is_char_boundary(start_b)
+                        && word.is_char_boundary(end_b)
+                    {
+                        tokens[token_len] = &word[start_b..end_b];
+                        token_len += 1;
+                    }
+                }
+            }
+
+            // シングルトントークナイザが直前の CFString を不要に retain し続けないよう空文字列へリセット
+            ffi::CFStringTokenizerSetString(
+                state.tokenizer,
+                state.empty_str,
+                ffi::CFRange {
+                    location: 0,
+                    length: 0,
+                },
+            );
+        }
+    }
+
+    extract_head_candidates_from_tokens(word, &tokens[..token_len])
 }
 
 #[cfg(not(target_os = "macos"))]
-fn segment_japanese_tokens_macos(word: &str) -> Vec<String> {
-    vec![word.to_string()]
+fn segment_and_extract_heads_macos(word: &str) -> Vec<Arc<str>> {
+    extract_head_candidates_from_tokens(word, &[word])
 }
 
 /// `CFStringTokenizer` で単一形態素（1 トークン）として扱われる短い複合名詞・和語複合語に対し、
@@ -1377,7 +1433,7 @@ fn extract_single_token_compound_head(word: &str) -> Option<&'static str> {
 /// 文脈共起照合用の主辞（ヘッド名詞・自立語）候補リストを優先順（特異度の高い順）で構築する。
 /// 単一形態素で分割されなかった語については、厳密ホワイトリストに一致する複合名詞のみ主辞へ展開し、
 /// 「皮肉」「克服」等の誤爆を完全に防ぐ。
-fn extract_head_candidates_from_tokens(word: &str, tokens: &[String]) -> Vec<Arc<str>> {
+fn extract_head_candidates_from_tokens(word: &str, tokens: &[&str]) -> Vec<Arc<str>> {
     if tokens.len() <= 1 {
         return extract_single_token_compound_head(word)
             .map(|h| vec![Arc::from(h)])
@@ -1387,7 +1443,7 @@ fn extract_head_candidates_from_tokens(word: &str, tokens: &[String]) -> Vec<Arc
     // 末尾の助詞・機能語・記号トークンをスキップして主辞トークン位置を特定
     let mut head_idx_opt = None;
     for idx in (0..tokens.len()).rev() {
-        if !is_trailing_function_or_punct_token(&tokens[idx]) {
+        if !is_trailing_function_or_punct_token(tokens[idx]) {
             head_idx_opt = Some(idx);
             break;
         }
@@ -1396,7 +1452,7 @@ fn extract_head_candidates_from_tokens(word: &str, tokens: &[String]) -> Vec<Arc
         return Vec::new();
     };
 
-    let head = tokens[head_idx].as_str();
+    let head = tokens[head_idx];
     if head.is_empty() {
         return Vec::new();
     }
@@ -1412,7 +1468,7 @@ fn extract_head_candidates_from_tokens(word: &str, tokens: &[String]) -> Vec<Arc
     // 直前トークンが機能語でない場合（例: ["熱い", "生", "ビール", "を"] や ["熱い", "お", "茶", "を"]）、
     // より具体的な複合語（"生ビール", "お茶"）を第1候補、主辞単体（"ビール", "茶"）を第2候補とする
     if head_idx >= 1 {
-        let prev = tokens[head_idx - 1].as_str();
+        let prev = tokens[head_idx - 1];
         if !prev.is_empty() && !is_trailing_function_or_punct_token(prev) {
             let mut combined = String::with_capacity(prev.len() + head.len());
             combined.push_str(prev);
@@ -1459,13 +1515,11 @@ pub fn morphological_context_fallbacks(word: &str) -> MorphFallbackList {
         return Arc::clone(cached);
     }
 
-    let tokens = run_sync_ffi(|| segment_japanese_tokens_macos(word));
-    let cands: Arc<[Arc<str>]> = Arc::from(extract_head_candidates_from_tokens(word, &tokens));
+    let cands: Arc<[Arc<str>]> = Arc::from(run_sync_ffi(|| segment_and_extract_heads_macos(word)));
 
-    if let Ok(mut guard) = cache.lock()
-        && let Err(v) = guard.update_if_present(word, Arc::clone(&cands))
-    {
-        guard.insert_new(Arc::from(word), v);
+    if let Ok(mut guard) = cache.lock() {
+        let inserted = Arc::clone(&cands);
+        guard.upsert_with(word, inserted, || Arc::from(word));
     }
 
     cands
@@ -1475,7 +1529,7 @@ pub fn morphological_context_fallbacks(word: &str) -> MorphFallbackList {
 /// SKK の見出し語補完（`opcode 4`）に適した平仮名見出し語（`"しゅじい"`, `"こうようじゅ"`, `"ぎんめだる"`, `"ぱーかー"`）を推定する。
 /// 結果はプロセス内のグローバルキャッシュに保持され、2 回目以降は $O(1)$ で即座に返る。
 pub fn infer_hiragana_reading(word: &str) -> Option<String> {
-    if word.chars().count() < 2 {
+    if word.len() > MAX_SYSTEM_DICT_WORD_BYTES || word.chars().count() < 2 {
         return None;
     }
     if word

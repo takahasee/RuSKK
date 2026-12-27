@@ -1,11 +1,19 @@
 use std::fs;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
 use crate::cache::{FxBuildHasher, FxHashMap, FxHashSet};
+
+#[inline]
+fn next_predictor_generation() -> u64 {
+    static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
+    NEXT_GEN.fetch_add(1, Ordering::Relaxed)
+}
 
 /// 見出し語補完（`Request::Completion` / opcode 4）用の事前構築インデックス。
 /// `frequencies`（個人の変換履歴）および `context_frequencies`（文脈共起プリセット・手動登録語）から
@@ -34,6 +42,8 @@ pub struct FrequencyPredictor {
     pub storage_path: Option<PathBuf>,
     #[serde(skip)]
     pub completion_index: CompletionIndex,
+    #[serde(skip)]
+    pub generation: u64,
 }
 
 impl FrequencyPredictor {
@@ -43,6 +53,7 @@ impl FrequencyPredictor {
             context_frequencies: FxHashMap::default(),
             storage_path: None,
             completion_index: CompletionIndex::default(),
+            generation: next_predictor_generation(),
         };
         if let Some(ref path) = storage_path
             && let Err(err) = predictor.load(path)
@@ -57,6 +68,35 @@ impl FrequencyPredictor {
         predictor
     }
 
+    /// 起動・リロード用: `storage_path` から生データを読み込み、有効な `context_frequencies` が空の場合は
+    /// 組み込みデフォルトプリセットを適用した上で、`expand_aliases()`（および補完インデックス構築）を 1 回だけ実行する。
+    /// 戻り値の `bool` は組み込みデフォルトプリセットが適用されたかどうかを示す。
+    pub fn load_with_default_presets(storage_path: Option<PathBuf>) -> anyhow::Result<(Self, bool)> {
+        let mut predictor = Self::new_unloaded(storage_path.clone());
+        if let Some(ref path) = storage_path
+            && path.exists()
+        {
+            let bytes = read_file_with_limit(path, MAX_DICT_FILE_BYTES)?;
+            let data = String::from_utf8(bytes)?;
+            let loaded: FrequencyPredictor = serde_json::from_str(&data)?;
+            predictor.frequencies = loaded.frequencies;
+            predictor.context_frequencies = loaded.context_frequencies;
+        }
+        let has_valid_context = predictor
+            .context_frequencies
+            .values()
+            .any(|m| m.values().any(|&v| v > 0));
+        let used_presets = if !has_valid_context {
+            predictor.context_frequencies.clear();
+            predictor.merge_default_presets_raw()?;
+            true
+        } else {
+            false
+        };
+        predictor.expand_aliases();
+        Ok((predictor, used_presets))
+    }
+
     /// ファイル読み込みやエイリアス展開を行わずに、保存先パスだけを設定した空のインスタンスを生成する。
     /// `init-seed` や `import-user-dict` など、直後に生データ読込・上書きを行う CLI サブコマンド用。
     pub fn new_unloaded(storage_path: Option<PathBuf>) -> Self {
@@ -65,6 +105,7 @@ impl FrequencyPredictor {
             context_frequencies: FxHashMap::default(),
             storage_path,
             completion_index: CompletionIndex::default(),
+            generation: next_predictor_generation(),
         }
     }
 
@@ -101,19 +142,20 @@ impl FrequencyPredictor {
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
-        use std::io::Write;
-        use std::sync::atomic::{AtomicU64, Ordering};
-
         static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
         if let Some(ref path) = self.storage_path {
+            if let Ok(meta) = fs::metadata(path)
+                && meta.is_dir()
+            {
+                anyhow::bail!("target seed path is a directory: {}", path.display());
+            }
             let parent = match path.parent() {
                 Some(p) if !p.as_os_str().is_empty() => p,
                 _ => Path::new("."),
             };
             fs::create_dir_all(parent)?;
 
-            let data = serde_json::to_string_pretty(&self)?;
             let file_name = path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -131,8 +173,13 @@ impl FrequencyPredictor {
             }
 
             let write_result = (|| -> anyhow::Result<()> {
-                let mut file = opts.open(&tmp_path)?;
-                file.write_all(data.as_bytes())?;
+                let file = opts.open(&tmp_path)?;
+                let mut writer = BufWriter::with_capacity(32 * 1024, file);
+                serde_json::to_writer_pretty(&mut writer, &self)?;
+                writer.flush()?;
+                let file = writer
+                    .into_inner()
+                    .map_err(|e| anyhow::anyhow!("flush failed: {}", e.error()))?;
                 file.sync_all()?;
                 Ok(())
             })();
@@ -195,9 +242,9 @@ impl FrequencyPredictor {
         self.merge_default_presets().is_ok()
     }
 
-    /// seed ファイル（~/.ruskkserv-frequency.json）を初期化またはマージして保存する。
-    /// force が true の場合はプリセットで完全上書きし、false の場合は既存データを保持したままマージする。
-    pub fn init_seed(&mut self, force: bool) -> anyhow::Result<()> {
+    /// seed ファイル（~/.ruskkserv-frequency.json）を初期化またはマージして保存のみ行う（CLI サブコマンド向け）。
+    /// 直後にプロセス終了する場合にランタイム用の補完インデックス構築 FFI を省略する。
+    pub fn init_seed_file_only(&mut self, force: bool) -> anyhow::Result<()> {
         if force {
             let preset = Self::default_preset_data()?;
             self.frequencies = preset.frequencies;
@@ -206,19 +253,23 @@ impl FrequencyPredictor {
             self.reload_raw_if_exists()?;
             self.merge_default_presets_raw()?;
         }
-        self.save()?;
+        self.save()
+    }
+
+    /// seed ファイル（~/.ruskkserv-frequency.json）を初期化またはマージして保存し、メモリ上のエイリアスも展開する。
+    /// force が true の場合はプリセットで完全上書きし、false の場合は既存データを保持したままマージする。
+    pub fn init_seed(&mut self, force: bool) -> anyhow::Result<()> {
+        self.init_seed_file_only(force)?;
         self.expand_aliases();
         Ok(())
     }
 
-    /// macSKK などのユーザー辞書 (skk-jisyo.utf8) をパースし、
-    /// 候補の順番に応じたスコアを frequencies にインポートする。
-    /// 辞書に現存する見出し語は最新の候補順（N, N-1, ..., 1）で上書き再構築して同点潰れを防ぎ、
-    /// 辞書に現れない（ユーザー辞書から削除済みの）見出し語の履歴は保持する。
-    /// 送りありブロック（例: `きr /[る/着/切/伐/]/[り/切/]/`）も正確にパースし、
-    /// `"[る"` や `"]"` などの不要記号の混入を完全に防止する。
-    /// context_frequencies が空の場合はデフォルトプリセットも自動注入する。
-    pub fn import_from_skk_dict<P: AsRef<Path>>(&mut self, dict_path: P) -> anyhow::Result<()> {
+    /// macSKK などのユーザー辞書 (skk-jisyo.utf8) をパースして frequencies を更新し、
+    /// ファイルへの保存のみを行う（CLI サブコマンド向け・補完インデックス再構築を省略）。
+    pub fn import_from_skk_dict_file_only<P: AsRef<Path>>(
+        &mut self,
+        dict_path: P,
+    ) -> anyhow::Result<()> {
         let bytes = read_file_with_limit(dict_path.as_ref(), MAX_DICT_FILE_BYTES)?;
         let content = String::from_utf8(bytes)?;
         self.reload_raw_if_exists()?;
@@ -270,10 +321,20 @@ impl FrequencyPredictor {
             let _ = self.merge_default_presets_raw();
         }
 
-        // エイリアス展開前のクリーンなデータを保存し、その後メモリ上でエイリアスを展開する
-        self.save()?;
-        self.expand_aliases();
+        // エイリアス展開前のクリーンなデータを保存する
+        self.save()
+    }
 
+    /// macSKK などのユーザー辞書 (skk-jisyo.utf8) をパースし、
+    /// 候補の順番に応じたスコアを frequencies にインポートする。
+    /// 辞書に現存する見出し語は最新の候補順（N, N-1, ..., 1）で上書き再構築して同点潰れを防ぎ、
+    /// 辞書に現れない（ユーザー辞書から削除済みの）見出し語の履歴は保持する。
+    /// 送りありブロック（例: `きr /[る/着/切/伐/]/[り/切/]/`）も正確にパースし、
+    /// `"[る"` や `"]"` などの不要記号の混入を完全に防止する。
+    /// context_frequencies が空の場合はデフォルトプリセットも自動注入する。
+    pub fn import_from_skk_dict<P: AsRef<Path>>(&mut self, dict_path: P) -> anyhow::Result<()> {
+        self.import_from_skk_dict_file_only(dict_path)?;
+        self.expand_aliases();
         Ok(())
     }
 
@@ -578,11 +639,7 @@ impl FrequencyPredictor {
                     skipped_cold.push(cand);
                 }
                 let dict_bonus = if in_dict { ANNOTATION_BONUS } else { 0 };
-                let shape_bonus = if !is_okuri
-                    && (crate::okuri::is_pure_okuri_nashi_candidate(clean)
-                        || crate::okuri::is_preserved_classical_or_adverb(clean)
-                        || !is_unverified_okuri_fragment(clean))
-                {
+                let shape_bonus = if !is_okuri && has_clean_okuri_nashi_shape(clean) {
                     OKURI_NASHI_CLEAN_BONUS
                 } else {
                     0
@@ -624,6 +681,7 @@ impl FrequencyPredictor {
         expand_map_aliases(&mut self.frequencies);
         expand_context_map_aliases(&mut self.context_frequencies);
         self.rebuild_completion_index();
+        self.generation = next_predictor_generation();
     }
 
     /// `frequencies` および `context_frequencies`（文脈共起プリセット・手動登録語）から、
@@ -713,23 +771,23 @@ impl FrequencyPredictor {
                     *entry = (*entry).max(t_base);
 
                     if ctx_reading.as_deref() != Some(t_read.as_str()) {
-                        let fwd = context_to_midashi
-                            .entry(ctx_word.clone())
-                            .or_default()
-                            .entry(t_read)
-                            .or_insert(0);
-                        *fwd = (*fwd).max(score.saturating_mul(10));
+                        let inner = context_to_midashi.entry(ctx_word.clone()).or_default();
+                        if let Some(cur) = inner.get_mut(t_read.as_str()) {
+                            *cur = (*cur).max(score.saturating_mul(10));
+                        } else {
+                            inner.insert(t_read, score.saturating_mul(10));
+                        }
                     }
                 }
 
                 // (b) 逆方向文脈連想 (target_word -> ctx_reading)
                 if let Some(ref c_read) = ctx_reading {
-                    let rev = context_to_midashi
-                        .entry(target_word.clone())
-                        .or_default()
-                        .entry(c_read.clone())
-                        .or_insert(0);
-                    *rev = (*rev).max(score.saturating_mul(6));
+                    let inner = context_to_midashi.entry(target_word.clone()).or_default();
+                    if let Some(cur) = inner.get_mut(c_read.as_str()) {
+                        *cur = (*cur).max(score.saturating_mul(6));
+                    } else {
+                        inner.insert(c_read.clone(), score.saturating_mul(6));
+                    }
                 }
 
                 // (c) クラスタ連想は終止形ターゲット（末尾が平仮名の用言）を軸に束ねる。
@@ -758,6 +816,7 @@ impl FrequencyPredictor {
             members.truncate(MAX_CLUSTER_MEMBERS);
 
             for i in 0..members.len() {
+                let mut inner_opt: Option<&mut FxHashMap<String, u64>> = None;
                 for j in 0..members.len() {
                     if i == j || members[i].0 == members[j].0 {
                         continue;
@@ -769,12 +828,22 @@ impl FrequencyPredictor {
                         continue;
                     }
                     let co_score = members[i].2.min(members[j].2).saturating_mul(4);
-                    let entry = context_to_midashi
-                        .entry(members[i].0.clone())
-                        .or_default()
-                        .entry(reading_b.clone())
-                        .or_insert(0);
-                    *entry = (*entry).max(co_score);
+                    let inner = match inner_opt.as_mut() {
+                        Some(m) => &mut **m,
+                        None => {
+                            inner_opt = Some(
+                                context_to_midashi
+                                    .entry(members[i].0.clone())
+                                    .or_default(),
+                            );
+                            inner_opt.as_deref_mut().unwrap()
+                        }
+                    };
+                    if let Some(cur) = inner.get_mut(reading_b.as_str()) {
+                        *cur = (*cur).max(co_score);
+                    } else {
+                        inner.insert(reading_b.clone(), co_score);
+                    }
                 }
             }
         }
@@ -870,7 +939,6 @@ impl FrequencyPredictor {
         // 2. upstream_cands から漏れた（yaskkserv2 の 64 件上限等で脱落した）インデックス内の前方一致見出し語を収集
         //    ソート済み配列への二分探索（partition_point）により O(log M + K) で前方一致範囲のみを走査する
         let mut extra_scored: Vec<(&'a str, u64, usize)> = Vec::new();
-        let mut seen_extra: FxHashSet<&'a str> = FxHashSet::default();
 
         let start = self
             .completion_index
@@ -883,33 +951,35 @@ impl FrequencyPredictor {
             let m_str = m.as_str();
             if m_str != prefix && !upstream_set.contains(m_str) {
                 let sc = score_for_midashi(m_str);
-                if sc > 0 && seen_extra.insert(m_str) {
+                if sc > 0 {
                     extra_scored.push((m_str, sc, m_str.chars().count()));
                 }
             }
         }
         if let Some(cm) = single_ctx_map {
-            for m in cm.keys() {
+            // sorted_midashi に未登録（midashi_scores に不在）の文脈専用見出し語のみ追加すれば重複しないため FxHashSet 不要
+            for (m, &ctx_bonus) in cm {
                 let m_str = m.as_str();
-                if m_str.starts_with(prefix)
+                if ctx_bonus > 0
+                    && m_str.starts_with(prefix)
                     && m_str != prefix
                     && !upstream_set.contains(m_str)
-                    && seen_extra.insert(m_str)
+                    && !self.completion_index.midashi_scores.contains_key(m_str)
                 {
-                    let sc = score_for_midashi(m_str);
-                    if sc > 0 {
-                        extra_scored.push((m_str, sc, m_str.chars().count()));
-                    }
+                    let sc = ctx_bonus.saturating_mul(10);
+                    extra_scored.push((m_str, sc, m_str.chars().count()));
                 }
             }
-        } else {
+        } else if !multi_ctx_maps.is_empty() {
+            let mut seen_ctx_extra: FxHashSet<&'a str> = FxHashSet::default();
             for cm in &multi_ctx_maps {
                 for m in cm.keys() {
                     let m_str = m.as_str();
                     if m_str.starts_with(prefix)
                         && m_str != prefix
                         && !upstream_set.contains(m_str)
-                        && seen_extra.insert(m_str)
+                        && !self.completion_index.midashi_scores.contains_key(m_str)
+                        && seen_ctx_extra.insert(m_str)
                     {
                         let sc = score_for_midashi(m_str);
                         if sc > 0 {
@@ -1008,20 +1078,25 @@ fn is_completion_target_midashi(midashi: &str) -> bool {
 /// 辞書ファイル読込の最大許容サイズ（128 MiB）。
 const MAX_DICT_FILE_BYTES: u64 = 128 * 1024 * 1024;
 
-/// サイズ上限付きでファイルをバイト列として読み込む（巨大ファイルによる OOM 防止）。
+/// サイズ上限付きで通常ファイルをバイト列として読み込む（巨大ファイルによる OOM および FIFO/デバイス読込ハング防止）。
 fn read_file_with_limit(path: &Path, max_bytes: u64) -> anyhow::Result<Vec<u8>> {
     use std::io::Read;
 
     let file = fs::File::open(path)?;
-    if let Ok(meta) = file.metadata()
-        && meta.len() > max_bytes
-    {
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        anyhow::bail!("not a regular file: {}", path.display());
+    }
+    if meta.len() > max_bytes {
         anyhow::bail!(
             "file exceeds maximum supported size ({max_bytes} bytes): {}",
             path.display()
         );
     }
-    let mut buf = Vec::new();
+    let prealloc = (meta.len() as usize)
+        .min(max_bytes as usize)
+        .min(16 * 1024 * 1024);
+    let mut buf = Vec::with_capacity(prealloc);
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)?;
     if (buf.len() as u64) > max_bytes {
@@ -1146,6 +1221,65 @@ pub fn clean_candidate(cand: &str) -> &str {
         Some((word, _)) => word.trim(),
         None => cand.trim(),
     }
+}
+
+/// 送りなし見出しに対する候補として、送り仮名・助詞漏れ・交ぜ書き断片のないクリーンな形状かを 1 パスで判定する。
+/// - 保存対象の連体詞・副詞（"斯く", "或る", "必ず" 等） -> true
+/// - 丁寧接頭辞＋漢字（"お肉", "お握り", "お母さん", "ご挨拶" 等） -> true
+/// - 漢字を含み、かつ末尾が平仮名でない複合語（"食べ物", "丸の内", "消しゴム" 等） -> true
+/// - 平仮名と「漢字またはカタカナ」が混在する断片（"貸そ", "右や", "したヤ" 等） -> false
+/// - 純粋な単一文字種・記号（"画素", "右矢", "下谷", "→", "ある", "テスト" 等） -> true
+#[inline]
+pub fn has_clean_okuri_nashi_shape(clean: &str) -> bool {
+    if clean.is_empty() {
+        return false;
+    }
+    if crate::okuri::is_preserved_classical_or_adverb(clean) {
+        return true;
+    }
+    let mut chars = clean.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+
+    let (mut has_hiragana, mut has_kanji, mut has_katakana, mut last_is_hiragana) =
+        if matches!(first, 'お' | 'ご') {
+            let Some(second) = chars.next() else {
+                return true;
+            };
+            if crate::okuri::is_kanji(second) {
+                return true;
+            }
+            let sec_hira = is_hiragana_char(second);
+            let sec_kata = !sec_hira
+                && (('\u{30A1}'..='\u{30F6}').contains(&second) || second == 'ー');
+            (true, false, sec_kata, sec_hira)
+        } else {
+            let hira = is_hiragana_char(first);
+            let kanji = !hira && crate::okuri::is_kanji(first);
+            let kata =
+                !hira && !kanji && (('\u{30A1}'..='\u{30F6}').contains(&first) || first == 'ー');
+            (hira, kanji, kata, hira)
+        };
+
+    for c in chars {
+        if is_hiragana_char(c) {
+            has_hiragana = true;
+            last_is_hiragana = true;
+        } else {
+            last_is_hiragana = false;
+            if crate::okuri::is_kanji(c) {
+                has_kanji = true;
+            } else if ('\u{30A1}'..='\u{30F6}').contains(&c) || c == 'ー' {
+                has_katakana = true;
+            }
+        }
+    }
+
+    if has_kanji && !last_is_hiragana {
+        return true;
+    }
+    !(has_hiragana && (has_kanji || has_katakana))
 }
 
 /// 送りなし見出しに対する候補として、辞書未掲載時に「漢字/カタカナ＋平仮名（送り仮名・助詞漏れ・交ぜ書き断片）」とみなすか判定する。
@@ -1780,7 +1914,7 @@ mod tests {
         );
         assert_eq!(ranked_migiya, vec!["→", "右矢", "右や"]);
 
-        // 3. is_unverified_okuri_fragment 単体検証
+        // 3. is_unverified_okuri_fragment および 1 パス形状判定 has_clean_okuri_nashi_shape 単体検証
         assert!(is_unverified_okuri_fragment("貸そ"));
         assert!(is_unverified_okuri_fragment("右や"));
         assert!(is_unverified_okuri_fragment("したヤ"));
@@ -1788,6 +1922,29 @@ mod tests {
         assert!(!is_unverified_okuri_fragment("右矢"));
         assert!(!is_unverified_okuri_fragment("→"));
         assert!(!is_unverified_okuri_fragment("お肉"));
+
+        assert!(!has_clean_okuri_nashi_shape("貸そ"));
+        assert!(!has_clean_okuri_nashi_shape("右や"));
+        assert!(!has_clean_okuri_nashi_shape("したヤ"));
+        assert!(!has_clean_okuri_nashi_shape("おヤツ"));
+        assert!(has_clean_okuri_nashi_shape("画素"));
+        assert!(has_clean_okuri_nashi_shape("右矢"));
+        assert!(has_clean_okuri_nashi_shape("→"));
+        assert!(has_clean_okuri_nashi_shape("お肉"));
+        assert!(has_clean_okuri_nashi_shape("お握り"));
+        assert!(has_clean_okuri_nashi_shape("食べ物"));
+        assert!(has_clean_okuri_nashi_shape("消しゴム"));
+        assert!(has_clean_okuri_nashi_shape("或る"));
+
+        // 4. カタカナ＋平仮名の交ぜ書き断片（"したヤ"）が、辞書未掲載同士でも純漢字候補より後方に沈むこと
+        let shitaya_cands = vec!["したヤ".to_string(), "下谷固有名".to_string()];
+        let ranked_shitaya = predictor.rank_candidates_with_annotation(
+            &[] as &[String],
+            "したや",
+            &shitaya_cands,
+            true,
+        );
+        assert_eq!(ranked_shitaya, vec!["下谷固有名", "したヤ"]);
     }
 
     #[test]
@@ -1939,15 +2096,19 @@ mod tests {
     }
 
     #[test]
-    fn test_read_file_with_limit_rejects_oversized_file() {
+    fn test_read_file_with_limit_rejects_oversized_and_non_regular_file() {
         use std::io::Write;
-        use tempfile::NamedTempFile;
+        use tempfile::{NamedTempFile, TempDir};
 
         let mut file = NamedTempFile::new().unwrap();
         file.write_all(b"0123456789").unwrap();
 
         assert_eq!(read_file_with_limit(file.path(), 10).unwrap(), b"0123456789");
         assert!(read_file_with_limit(file.path(), 9).is_err());
+
+        // ディレクトリ等の非通常ファイルは読込拒否されること
+        let dir = TempDir::new().unwrap();
+        assert!(read_file_with_limit(dir.path(), 1024).is_err());
     }
 
     #[test]

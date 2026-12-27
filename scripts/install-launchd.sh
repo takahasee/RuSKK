@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+umask 077
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CONFIG="${ROOT}/launchd/config.env"
@@ -27,6 +28,30 @@ expand_path() {
     "~/"*) printf '%s\n' "${HOME}${1#\~}" ;;
     "~") printf '%s\n' "$HOME" ;;
     *) printf '%s\n' "$1" ;;
+  esac
+}
+
+reject_control_chars() {
+  var_name="$1"
+  var_val="$2"
+  case "$var_val" in
+    *["$(printf '\r\n')"]*)
+      echo "error: ${var_name} に改行文字を含めることはできません" >&2
+      exit 1
+      ;;
+  esac
+}
+
+validate_bool_flag() {
+  var_name="$1"
+  var_val="$2"
+  norm_val="$(printf '%s' "$var_val" | tr '[:upper:]' '[:lower:]')"
+  case "$norm_val" in
+    0|1|true|false|yes|no|on|off) ;;
+    *)
+      echo "error: ${var_name} は 0|1|true|false|yes|no|on|off のいずれかを指定してください: ${var_val}" >&2
+      exit 1
+      ;;
   esac
 }
 
@@ -65,7 +90,20 @@ load_config() {
   RUSKKSERV_CONTEXT_RANKING="${RUSKKSERV_CONTEXT_RANKING:-1}"
   RUSKKSERV_ANNOTATION_PRIORITY="${RUSKKSERV_ANNOTATION_PRIORITY:-1}"
   RUSKKSERV_STRICT_OKURI="${RUSKKSERV_STRICT_OKURI:-1}"
+  validate_bool_flag "RUSKKSERV_OKURI_EXPANSION" "$RUSKKSERV_OKURI_EXPANSION"
+  validate_bool_flag "RUSKKSERV_CONTEXT_RANKING" "$RUSKKSERV_CONTEXT_RANKING"
+  validate_bool_flag "RUSKKSERV_ANNOTATION_PRIORITY" "$RUSKKSERV_ANNOTATION_PRIORITY"
+  validate_bool_flag "RUSKKSERV_STRICT_OKURI" "$RUSKKSERV_STRICT_OKURI"
+
   RUSKKSERV_BACKEND_ORDER="${RUSKKSERV_BACKEND_ORDER:-yaskkserv2-first}"
+  case "$RUSKKSERV_BACKEND_ORDER" in
+    yaskkserv2|yaskkserv2-first|yaskkserv2_first|azookey|azookey-first|azookey_first) ;;
+    *)
+      echo "error: RUSKKSERV_BACKEND_ORDER は yaskkserv2-first|azookey-first のいずれかを指定してください: ${RUSKKSERV_BACKEND_ORDER}" >&2
+      exit 1
+      ;;
+  esac
+
   RUSKKSERV_YASKKSERV2_ENCODING="${RUSKKSERV_YASKKSERV2_ENCODING:-euc}"
   case "$RUSKKSERV_YASKKSERV2_ENCODING" in
     euc|utf8|euc-req-utf8-resp) ;;
@@ -79,6 +117,14 @@ load_config() {
   if [ -n "$MACSKK_USER_DICT_PATH" ]; then
     MACSKK_USER_DICT_PATH="$(expand_path "$MACSKK_USER_DICT_PATH")"
   fi
+
+  reject_control_chars "RUSKKSERV_BIN" "$RUSKKSERV_BIN"
+  reject_control_chars "YASKKSERV2_BIN" "$YASKKSERV2_BIN"
+  reject_control_chars "YASKKSERV2_DICTIONARY" "$YASKKSERV2_DICTIONARY"
+  reject_control_chars "YASKKSERV2_GOOGLE_CACHE" "$YASKKSERV2_GOOGLE_CACHE"
+  reject_control_chars "LOG_DIR" "$LOG_DIR"
+  reject_control_chars "RUSKKSERV_LOG_LEVEL" "$RUSKKSERV_LOG_LEVEL"
+  reject_control_chars "MACSKK_USER_DICT_PATH" "$MACSKK_USER_DICT_PATH"
 }
 
 check_binaries() {
@@ -110,6 +156,10 @@ escape_plist_sed() {
 render_plist() {
   template="$1"
   dest="$2"
+  if [ -L "$dest" ]; then
+    echo "error: 出力先 plist がシンボリックリンクのため中止します: ${dest}" >&2
+    exit 1
+  fi
   esc_ruskkserv_bin="$(escape_plist_sed "$RUSKKSERV_BIN")"
   esc_yaskkserv2_bin="$(escape_plist_sed "$YASKKSERV2_BIN")"
   esc_yaskkserv2_dict="$(escape_plist_sed "$YASKKSERV2_DICTIONARY")"
@@ -134,6 +184,7 @@ render_plist() {
     midashi_utf8_sed='/@YASKKSERV2_MIDASHI_UTF8_LINE@/d'
   fi
 
+  tmp_dest="$(mktemp "${dest}.tmp.XXXXXX")"
   sed \
     -e "s|@RUSKKSERV_BIN@|${esc_ruskkserv_bin}|g" \
     -e "s|@SKK_PROXY_BIN@|${esc_ruskkserv_bin}|g" \
@@ -154,7 +205,15 @@ render_plist() {
     -e "s|@RUSKKSERV_YASKKSERV2_ENCODING@|${esc_yaskkserv2_encoding}|g" \
     -e "s|@RUSKKSERV_LOG_LEVEL@|${esc_log_level}|g" \
     -e "s|@MACSKK_USER_DICT_PATH@|${esc_user_dict}|g" \
-    "$template" >"$dest"
+    "$template" >"$tmp_dest"
+
+  chmod 600 "$tmp_dest"
+  if ! /usr/bin/plutil -lint "$tmp_dest" >/dev/null; then
+    rm -f "$tmp_dest"
+    echo "error: 生成された plist の構文検証に失敗しました: ${dest}" >&2
+    exit 1
+  fi
+  mv -f "$tmp_dest" "$dest"
 }
 
 bootout_if_loaded() {

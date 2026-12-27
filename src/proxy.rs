@@ -18,6 +18,8 @@ use crate::frequency::SharedPredictor;
 use crate::protocol::{Request, is_found, parse_request};
 
 const MAX_LINE_BYTES: u64 = 8192;
+/// 見出し語・補完プレフィックスとして許容する最大バイト長（異常長入力による送りあり並列増幅・FFI DoS 防止）
+const MAX_MIDASHI_BYTES: usize = 512;
 /// 同時接続クライアントの上限数（ローカル DoS / FD 枯渇対策）
 const MAX_CONCURRENT_CLIENTS: usize = 64;
 /// クライアント接続の無通信アイドルタイムアウト
@@ -62,6 +64,16 @@ struct PendingContext {
     hits: u32,
 }
 
+/// 直前確定文脈に対する正規化キー解決結果の世代付きメモ。
+/// 同一確定文脈が継続している間の後続打鍵・変換・補完における `MORPH_CACHE` ロック・ハッシュ検索・`Arc` 再確保をゼロ化する。
+#[derive(Debug, Clone)]
+struct CachedResolvedContext {
+    raw_word: Arc<str>,
+    predictor_gen: u64,
+    lookup_key: Option<Arc<str>>,
+    completion_key: Option<Option<Arc<str>>>,
+}
+
 /// Apple Silicon (M1〜M4 / A18 Pro) の 128 バイトキャッシュラインに整合させ、
 /// マルチコア並行アクセス時の偽共有（False Sharing）によるキャッシュバウンスをハードウェアレベルでゼロ化
 #[derive(Debug, Default)]
@@ -69,6 +81,7 @@ struct PendingContext {
 struct SharedContextState {
     session_context: Option<(Arc<str>, Instant)>,
     pending_context: Option<PendingContext>,
+    resolved_memo: Option<CachedResolvedContext>,
 }
 
 impl SharedContextState {
@@ -78,6 +91,7 @@ impl SharedContextState {
             && now.duration_since(time) > CONTEXT_TTL
         {
             self.session_context = None;
+            self.resolved_memo = None;
         }
         self.session_context.as_ref().map(|(w, _)| Arc::clone(w))
     }
@@ -111,6 +125,7 @@ impl SharedContextState {
             } else if now.duration_since(pending.time) <= CONTEXT_TTL {
                 // 見出し語が変わったため、前回の単語が確定したと判定して昇格
                 self.session_context = Some((pending.word, pending.time));
+                self.resolved_memo = None;
                 trace!(
                     context = ?self.session_context,
                     new_midashi = ?midashi,
@@ -118,6 +133,7 @@ impl SharedContextState {
                 );
             } else {
                 self.session_context = None;
+                self.resolved_memo = None;
             }
         }
         self.current_context(now)
@@ -185,6 +201,8 @@ impl Proxy {
 
         let proxy = Arc::new(self);
         let shared_context = Arc::new(std::sync::Mutex::new(SharedContextState::default()));
+        let host_resp: Arc<[u8]> =
+            Arc::from(format!("ruskkserv/{}: ", proxy.listen).into_bytes());
 
         // バックエンドおよびシステム辞書をバックグラウンドで並行ウォームアップ
         // （macOS の App Nap 解除・補完モデル展開と CoreServices 辞書インデックス初期化・接続プール確立を同時進行させる）
@@ -255,9 +273,12 @@ impl Proxy {
                     let _ = stream.set_nodelay(true);
                     let proxy = Arc::clone(&proxy);
                     let shared_context = Arc::clone(&shared_context);
+                    let host_resp = Arc::clone(&host_resp);
                     tokio::spawn(async move {
                         let _permit = permit;
-                        if let Err(err) = handle_client(proxy, shared_context, stream).await {
+                        if let Err(err) =
+                            handle_client(proxy, shared_context, host_resp, stream).await
+                        {
                             debug!(%peer, error = %err, "client session ended");
                         }
                     });
@@ -276,6 +297,7 @@ impl Proxy {
 async fn handle_client(
     proxy: Arc<Proxy>,
     shared_context: Arc<std::sync::Mutex<SharedContextState>>,
+    host_resp: Arc<[u8]>,
     stream: TcpStream,
 ) -> anyhow::Result<()> {
     let peer = stream.peer_addr().ok();
@@ -343,11 +365,10 @@ async fn handle_client(
                 write_client_response(&mut writer, VERSION_RESP).await?;
             }
             Request::Host => {
-                let host = format!("ruskkserv/{}: ", proxy.listen);
-                write_client_response(&mut writer, host.as_bytes()).await?;
+                write_client_response(&mut writer, &host_resp).await?;
             }
             Request::Lookup(midashi) => {
-                if midashi.is_empty() {
+                if midashi.is_empty() || midashi.len() > MAX_MIDASHI_BYTES {
                     write_client_response(&mut writer, b"4\n").await?;
                     continue;
                 }
@@ -355,43 +376,69 @@ async fn handle_client(
                 let midashi_str = decode_euc_or_utf8(midashi);
                 let midashi_kind = crate::okuri::classify_midashi(&midashi_str);
                 let is_affix = !matches!(midashi_kind, crate::okuri::MidashiKind::Normal(_));
-                let now = Instant::now();
+                let lookup_start = Instant::now();
 
                 // 同一 TCP コネクション内での直前 Lookup レスポンスからの経過時間を判定。
                 // 50ms 未満の超高速な連続 Lookup は、macSKK の補完候補展開に伴う機械的連射スキャンであるため、
                 // 文脈確定（pending_context の昇格および更新）の対象外として保護する。
                 // （※ Request::Completion 応答時刻は更新しないため、補完直後の高速 Space 変換は通常通り文脈が効く）
                 let is_completion_burst = conn_last_lookup_time
-                    .map(|t| now.duration_since(t) < Duration::from_millis(50))
+                    .map(|t| lookup_start.duration_since(t) < Duration::from_millis(50))
                     .unwrap_or(false);
 
-                // 複数 TCP 接続を跨いで文脈を安全に共有・判定する
-                let session_ctx_snapshot = {
+                // 複数 TCP 接続を跨いで文脈を安全に共有・判定する（同時に解決済みメモも取得）
+                let (session_ctx_snapshot, memo_snapshot) = {
                     let mut ctx = shared_context.lock().unwrap_or_else(|e| e.into_inner());
 
                     // 文脈連動（context_ranking）が有効で、かつ補完連射でない場合、
                     // 手動での変換において前回の単語が確定されたかを判定して session_context に昇格する。
-                    if proxy.context_ranking && !is_completion_burst {
-                        ctx.on_lookup_start(&midashi_str, now)
+                    let current = if proxy.context_ranking && !is_completion_burst {
+                        ctx.on_lookup_start(&midashi_str, lookup_start)
                     } else {
-                        ctx.current_context(now)
-                    }
+                        ctx.current_context(lookup_start)
+                    };
+                    let memo = current.as_ref().and_then(|c| {
+                        ctx.resolved_memo
+                            .as_ref()
+                            .filter(|m| Arc::ptr_eq(&m.raw_word, c) || m.raw_word.as_ref() == c.as_ref())
+                            .map(|m| (m.predictor_gen, m.lookup_key.clone()))
+                    });
+                    (current, memo)
                 };
 
                 // 文脈共起ルールが存在する正規化文脈キー（完全一致、または形態素解析による右主辞キー）へ解決する。
-                // 未該当語は None に正規化し、また「鶏むね肉」→「肉」のように同一主辞の LookupCache エントリを集約共有する。
+                // 同一文脈・同一 predictor 世代であれば解決メモを再利用し、ハッシュ検索・形態素解析・Arc 確保を完全スキップする。
                 let resolved_ctx: Option<Arc<str>> = if proxy.context_ranking
                     && !is_affix
                     && let Some(ref c) = session_ctx_snapshot
                 {
-                    let guard = proxy.predictor.read().unwrap_or_else(|e| e.into_inner());
-                    guard.resolve_context_key(c).map(|key| {
-                        if key == c.as_ref() {
-                            Arc::clone(c)
+                    let (pred_gen, resolved, hit_memo) = {
+                        let guard = proxy.predictor.read().unwrap_or_else(|e| e.into_inner());
+                        if let Some((memo_gen, memo_key)) = memo_snapshot
+                            && memo_gen == guard.generation
+                        {
+                            (memo_gen, memo_key, true)
                         } else {
-                            Arc::from(key)
+                            let resolved = guard.resolve_context_key(c).map(|key| {
+                                if key == c.as_ref() {
+                                    Arc::clone(c)
+                                } else {
+                                    Arc::from(key)
+                                }
+                            });
+                            (guard.generation, resolved, false)
                         }
-                    })
+                    };
+                    if !hit_memo {
+                        let mut ctx = shared_context.lock().unwrap_or_else(|e| e.into_inner());
+                        ctx.resolved_memo = Some(CachedResolvedContext {
+                            raw_word: Arc::clone(c),
+                            predictor_gen: pred_gen,
+                            lookup_key: resolved.clone(),
+                            completion_key: None,
+                        });
+                    }
+                    resolved
                 } else {
                     None
                 };
@@ -400,7 +447,6 @@ async fn handle_client(
                     None => &[],
                 };
 
-                let lookup_start = Instant::now();
                 let overall_deadline = OVERALL_LOOKUP_DEADLINE;
                 let ctx_key = ctx_ref.first().map(|a| a.as_ref());
 
@@ -433,7 +479,7 @@ async fn handle_client(
                         && let Some(ref top) = cached.top_candidate
                     {
                         let mut ctx = shared_context.lock().unwrap_or_else(|e| e.into_inner());
-                        ctx.on_lookup_result(&midashi_str, Arc::clone(top), now);
+                        ctx.on_lookup_result(&midashi_str, Arc::clone(top), lookup_start);
                     }
                     write_client_response(&mut writer, &cached.response).await?;
                     conn_last_lookup_time = Some(Instant::now());
@@ -455,9 +501,9 @@ async fn handle_client(
                         overall_deadline,
                     )
                     .await;
-                    let resp_arc: Arc<[u8]> = Arc::from(resp_to_send);
-                    trace!(?peer, kind = ?midashi_kind, resp = ?String::from_utf8_lossy(&resp_arc), "sending affix response to client");
-                    if is_found(&resp_arc) {
+                    trace!(?peer, kind = ?midashi_kind, resp = ?String::from_utf8_lossy(&resp_to_send), "sending affix response to client");
+                    if is_found(&resp_to_send) {
+                        let resp_arc: Arc<[u8]> = Arc::from(resp_to_send.as_bytes());
                         proxy.lookup_cache.insert_by_ref(
                             ctx_key,
                             &midashi_str,
@@ -466,8 +512,10 @@ async fn handle_client(
                                 top_candidate: None,
                             },
                         );
+                        write_client_response(&mut writer, &resp_arc).await?;
+                    } else {
+                        write_client_response(&mut writer, &resp_to_send).await?;
                     }
-                    write_client_response(&mut writer, &resp_arc).await?;
                     conn_last_lookup_time = Some(Instant::now());
                     continue;
                 }
@@ -498,17 +546,18 @@ async fn handle_client(
                     }
                 };
 
-                // 文脈連動が有効で、補完連射でなく、返却第1候補が漢字を含む場合のみ次回のための直前単語として保留する。
+                // 文脈連動が有効で、補完連射でなく、返却第1候補が漢字を含む（または登録済み文脈語の）場合のみ次回のための直前単語として保留する。
                 if proxy.context_ranking
                     && !is_completion_burst
                     && let Some(ref top) = outcome.top_candidate
                 {
                     let mut ctx = shared_context.lock().unwrap_or_else(|e| e.into_inner());
-                    ctx.on_lookup_result(&midashi_str, Arc::clone(top), now);
+                    ctx.on_lookup_result(&midashi_str, Arc::clone(top), lookup_start);
                 }
 
-                let resp_arc: Arc<[u8]> = Arc::from(outcome.response);
-                if !outcome.skip_cache && is_found(&resp_arc) {
+                trace!(?peer, resp = ?String::from_utf8_lossy(&outcome.response), "sending response to client");
+                if !outcome.skip_cache && is_found(&outcome.response) {
+                    let resp_arc: Arc<[u8]> = Arc::from(outcome.response.as_bytes());
                     let effective_ctx_key = if outcome.context_matched {
                         ctx_key
                     } else {
@@ -522,14 +571,14 @@ async fn handle_client(
                             top_candidate: outcome.top_candidate,
                         },
                     );
+                    write_client_response(&mut writer, &resp_arc).await?;
+                } else {
+                    write_client_response(&mut writer, &outcome.response).await?;
                 }
-
-                trace!(?peer, resp = ?String::from_utf8_lossy(&resp_arc), "sending response to client");
-                write_client_response(&mut writer, &resp_arc).await?;
                 conn_last_lookup_time = Some(Instant::now());
             }
             Request::Completion(prefix) => {
-                if prefix.is_empty() {
+                if prefix.is_empty() || prefix.len() > MAX_MIDASHI_BYTES {
                     write_client_response(&mut writer, b"4\n").await?;
                     continue;
                 }
@@ -542,19 +591,45 @@ async fn handle_client(
                 );
                 let comp_ctx_resolved: Option<Arc<str>> = if !is_affix_comp && proxy.context_ranking
                 {
-                    let peeked = {
+                    let (peeked, comp_memo) = {
                         let mut ctx = shared_context.lock().unwrap_or_else(|e| e.into_inner());
-                        ctx.peek_context_for_completion(&prefix_str, start)
+                        let p = ctx.peek_context_for_completion(&prefix_str, start);
+                        let m = p.as_ref().and_then(|c| {
+                            ctx.resolved_memo
+                                .as_ref()
+                                .filter(|m| Arc::ptr_eq(&m.raw_word, c) || m.raw_word.as_ref() == c.as_ref())
+                                .and_then(|m| m.completion_key.clone().map(|ck| (m.predictor_gen, ck)))
+                        });
+                        (p, m)
                     };
                     if let Some(c) = peeked {
-                        let guard = proxy.predictor.read().unwrap_or_else(|e| e.into_inner());
-                        guard.resolve_completion_context_key(&c).map(|key| {
-                            if key == c.as_ref() {
-                                c
+                        let (pred_gen, resolved, hit_memo) = {
+                            let guard = proxy.predictor.read().unwrap_or_else(|e| e.into_inner());
+                            if let Some((memo_gen, memo_ck)) = comp_memo
+                                && memo_gen == guard.generation
+                            {
+                                (memo_gen, memo_ck, true)
                             } else {
-                                Arc::from(key)
+                                let ck = guard.resolve_completion_context_key(&c).map(|key| {
+                                    if key == c.as_ref() {
+                                        Arc::clone(&c)
+                                    } else {
+                                        Arc::from(key)
+                                    }
+                                });
+                                (guard.generation, ck, false)
                             }
-                        })
+                        };
+                        if !hit_memo {
+                            let mut ctx = shared_context.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(ref mut m) = ctx.resolved_memo
+                                && m.predictor_gen == pred_gen
+                                && (Arc::ptr_eq(&m.raw_word, &c) || m.raw_word.as_ref() == c.as_ref())
+                            {
+                                m.completion_key = Some(resolved.clone());
+                            }
+                        }
+                        resolved
                     } else {
                         None
                     }
@@ -616,22 +691,24 @@ async fn handle_client(
                                 &upstream_cands,
                                 proxy.context_ranking,
                             )
-                            .map(|ranked| format_candidates_response_str(&ranked))
+                            .map(|ranked| RawResponse::Bytes(format_candidates_response_str(&ranked)))
                     };
                     if let Some(new_response) = new_response_opt {
                         response = new_response;
                     }
                 }
-                let resp_arc: Arc<[u8]> = Arc::from(response);
-                if is_found(&resp_arc) {
+                trace!(?peer, ?hit, resp = ?String::from_utf8_lossy(&response), "completion upstream response");
+                if is_found(&response) {
+                    let resp_arc: Arc<[u8]> = Arc::from(response.as_bytes());
                     proxy.lookup_cache.insert_completion_by_ref(
                         comp_ctx_key,
                         &prefix_str,
                         Arc::clone(&resp_arc),
                     );
+                    write_client_response(&mut writer, &resp_arc).await?;
+                } else {
+                    write_client_response(&mut writer, &response).await?;
                 }
-                trace!(?peer, ?hit, resp = ?String::from_utf8_lossy(&resp_arc), "completion upstream response");
-                write_client_response(&mut writer, &resp_arc).await?;
             }
         }
     }
@@ -649,8 +726,53 @@ async fn write_client_response(
     }
 }
 
+/// ミス応答（`4\n`）でのヒープ確保を完全にゼロ化するための軽量レスポンス表現。
+enum RawResponse {
+    NotFound,
+    Bytes(Vec<u8>),
+}
+
+impl RawResponse {
+    #[inline]
+    fn from_backend_slice(resp: &[u8]) -> Self {
+        if resp == b"4\n" {
+            Self::NotFound
+        } else {
+            Self::Bytes(resp.to_vec())
+        }
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::NotFound => b"4\n",
+            Self::Bytes(v) => v.as_slice(),
+        }
+    }
+}
+
+impl std::ops::Deref for RawResponse {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+#[inline]
+async fn query_backend_raw(
+    backend: &Backend,
+    request: &Request<'_>,
+    timeout_duration: Duration,
+) -> Result<RawResponse, crate::backend::BackendError> {
+    backend
+        .query_with_visitor(request, timeout_duration, RawResponse::from_backend_slice)
+        .await
+}
+
 struct LookupOutcome {
-    response: Vec<u8>,
+    response: RawResponse,
     /// クレンジング済み文脈対象候補（漢字を含む語、または `context_frequencies` 登録済みの非漢字語）
     top_candidate: Option<Arc<str>>,
     skip_cache: bool,
@@ -690,7 +812,7 @@ fn rank_candidates_to_response(
 ) -> LookupOutcome {
     if cands.is_empty() {
         return LookupOutcome {
-            response: b"4\n".to_vec(),
+            response: RawResponse::NotFound,
             top_candidate: None,
             skip_cache: false,
             context_matched: false,
@@ -719,7 +841,7 @@ fn rank_candidates_to_response(
         );
         let top_candidate = extract_context_top_candidate(ranked.first().copied(), &proxy.predictor);
         LookupOutcome {
-            response: format_candidates_response_str(&ranked),
+            response: RawResponse::Bytes(format_candidates_response_str(&ranked)),
             top_candidate,
             skip_cache: had_skipped || first_cold_skipped,
             context_matched,
@@ -736,7 +858,7 @@ fn rank_candidates_to_response(
         }
         let top_candidate = extract_context_top_candidate(cands.first().copied(), &proxy.predictor);
         LookupOutcome {
-            response: format_candidates_response_str(cands),
+            response: RawResponse::Bytes(format_candidates_response_str(cands)),
             top_candidate,
             skip_cache: first_cold_skipped,
             context_matched: false,
@@ -847,7 +969,7 @@ async fn finalize_raw_response(
     lookup_start: Instant,
     overall_deadline: Duration,
     rank_midashi: &str,
-    response: Vec<u8>,
+    response: RawResponse,
     first_cold_skipped: bool,
 ) -> LookupOutcome {
     if !is_found(&response) {
@@ -1021,23 +1143,23 @@ async fn query_azookey_fallback(
     is_okuri_candidate: bool,
     start: Instant,
     overall_deadline: Duration,
-) -> (Vec<u8>, Option<Vec<String>>, BackendHit) {
+) -> (RawResponse, Option<Vec<String>>, BackendHit) {
     if is_okuri_candidate
         && let Some(stems) =
             expand_azookey_okuri(&proxy.azookey, midashi_str, start, overall_deadline).await
     {
         let refs: Vec<&str> = stems.iter().map(|s| s.as_str()).collect();
-        let resp = format_candidates_response_str(&refs);
+        let resp = RawResponse::Bytes(format_candidates_response_str(&refs));
         return (resp, Some(stems), BackendHit::Azookey);
     }
 
     let remaining = overall_deadline.saturating_sub(start.elapsed());
     let azoo_timeout = proxy.azookey.timeout.min(remaining);
     if azoo_timeout.is_zero() {
-        return (b"4\n".to_vec(), None, BackendHit::None);
+        return (RawResponse::NotFound, None, BackendHit::None);
     }
 
-    match proxy.azookey.query_with_timeout(request, azoo_timeout).await {
+    match query_backend_raw(&proxy.azookey, request, azoo_timeout).await {
         Ok(response) => {
             let hit = if is_found(&response) {
                 debug!(
@@ -1063,7 +1185,7 @@ async fn query_azookey_fallback(
                 elapsed_ms = start.elapsed().as_millis(),
                 "azookey fallback failed"
             );
-            (b"4\n".to_vec(), None, BackendHit::None)
+            (RawResponse::NotFound, None, BackendHit::None)
         }
     }
 }
@@ -1076,17 +1198,17 @@ async fn lookup_yaskkserv2_then_azookey(
     is_okuri_candidate: bool,
     start: Instant,
     overall_deadline: Duration,
-) -> (Vec<u8>, Option<Vec<String>>, BackendHit) {
+) -> (RawResponse, Option<Vec<String>>, BackendHit) {
     let remaining_overall = overall_deadline.saturating_sub(start.elapsed());
     if remaining_overall.is_zero() {
         debug!("overall deadline reached before lookup, returning not found immediately");
-        return (b"4\n".to_vec(), None, BackendHit::None);
+        return (RawResponse::NotFound, None, BackendHit::None);
     }
 
     let yaskk_timeout = proxy.yaskkserv2.timeout.min(remaining_overall);
     if !yaskk_timeout.is_zero() {
         let mut yaskk_fut =
-            std::pin::pin!(proxy.yaskkserv2.query_with_timeout(request, yaskk_timeout));
+            std::pin::pin!(query_backend_raw(&proxy.yaskkserv2, request, yaskk_timeout));
 
         let hedge_fired = if remaining_overall > PRIMARY_HEDGE_DELAY
             && yaskk_timeout > PRIMARY_HEDGE_DELAY
@@ -1249,7 +1371,13 @@ async fn handle_lookup_azookey_first(
             let req_midashi = midashi_str.to_string();
             Some(tokio::spawn(async move {
                 let req = Request::Lookup(req_midashi.as_bytes());
-                yaskk.query_with_timeout(&req, fb_timeout).await.ok()
+                yaskk
+                    .query_with_visitor(&req, fb_timeout, |resp| {
+                        is_found(resp).then(|| resp.to_vec())
+                    })
+                    .await
+                    .ok()
+                    .flatten()
             }))
         } else {
             None
@@ -1365,11 +1493,12 @@ async fn handle_lookup_azookey_first(
             };
             let fb_timeout = proxy.yaskkserv2.timeout.min(cap_ms).min(remaining_fb);
             if !fb_timeout.is_zero()
-                && let Ok(fallback_resp) = proxy
+                && let Ok(Some(fallback_resp)) = proxy
                     .yaskkserv2
-                    .query_with_timeout(request, fb_timeout)
+                    .query_with_visitor(request, fb_timeout, |resp| {
+                        is_found(resp).then(|| resp.to_vec())
+                    })
                     .await
-                && is_found(&fallback_resp)
             {
                 fallback_resp_buf = Some(fallback_resp);
             }
@@ -1455,14 +1584,14 @@ async fn lookup_affix(
     inner_reading: &str,
     start: Instant,
     overall_deadline: Duration,
-) -> Vec<u8> {
+) -> RawResponse {
     let (mut response, found) =
         lookup_single_backend(&proxy.yaskkserv2, request, start, overall_deadline).await;
 
     if found && is_found(&response) {
         if contains_okuri_bracket_block(&response) {
             let unpacked = crate::encoding::parse_candidates_unpacked_borrowed(&response);
-            response = format_candidates_response_str(&unpacked);
+            response = RawResponse::Bytes(format_candidates_response_str(&unpacked));
         }
         if has_multiple_candidates(&response) {
             let should_rank = {
@@ -1476,7 +1605,7 @@ async fn lookup_affix(
                         let guard = proxy.predictor.read().unwrap_or_else(|e| e.into_inner());
                         guard.rank_candidates_borrowed(&[] as &[&str], midashi_str, &cands, false)
                     };
-                    response = format_candidates_response_str(&ranked);
+                    response = RawResponse::Bytes(format_candidates_response_str(&ranked));
                 }
             }
         }
@@ -1488,10 +1617,8 @@ async fn lookup_affix(
     let azookey_timeout = proxy.azookey.timeout.min(remaining);
     if !azookey_timeout.is_zero() {
         let stripped_req = Request::Lookup(inner_reading.as_bytes());
-        if let Ok(primary_resp) = proxy
-            .azookey
-            .query_with_timeout(&stripped_req, azookey_timeout)
-            .await
+        if let Ok(primary_resp) =
+            query_backend_raw(&proxy.azookey, &stripped_req, azookey_timeout).await
             && is_found(&primary_resp)
         {
             let raw_cands = parse_candidates_borrowed(&primary_resp);
@@ -1506,7 +1633,7 @@ async fn lookup_affix(
                 }
             }
             if !sanitized.is_empty() {
-                return format_candidates_response_str(&sanitized);
+                return RawResponse::Bytes(format_candidates_response_str(&sanitized));
             }
         }
     }
@@ -1520,16 +1647,16 @@ async fn lookup_single_backend(
     request: &Request<'_>,
     start: Instant,
     overall_deadline: Duration,
-) -> (Vec<u8>, bool) {
+) -> (RawResponse, bool) {
     let elapsed = start.elapsed();
     let backend_timeout = backend
         .timeout
         .min(overall_deadline.saturating_sub(elapsed));
     if backend_timeout.is_zero() {
-        return (b"4\n".to_vec(), false);
+        return (RawResponse::NotFound, false);
     }
 
-    match backend.query_with_timeout(request, backend_timeout).await {
+    match query_backend_raw(backend, request, backend_timeout).await {
         Ok(response) => {
             let found = is_found(&response);
             (response, found)
@@ -1541,7 +1668,7 @@ async fn lookup_single_backend(
                 elapsed_ms = start.elapsed().as_millis(),
                 "backend failed on affix query"
             );
-            (b"4\n".to_vec(), false)
+            (RawResponse::NotFound, false)
         }
     }
 }
@@ -1601,8 +1728,8 @@ fn rank_with_budget_and_prewarm<'a, S: AsRef<str>>(
 fn interpret_backend_result(
     backend: &Backend,
     start: Instant,
-    res: Result<Vec<u8>, crate::backend::BackendError>,
-) -> Option<Vec<u8>> {
+    res: Result<RawResponse, crate::backend::BackendError>,
+) -> Option<RawResponse> {
     match res {
         Ok(response) if is_found(&response) => {
             debug!(
@@ -1635,8 +1762,8 @@ fn interpret_backend_result(
 fn finalize_second_result(
     backend: &Backend,
     start: Instant,
-    result: Result<Vec<u8>, crate::backend::BackendError>,
-) -> (Vec<u8>, OrderedHit) {
+    result: Result<RawResponse, crate::backend::BackendError>,
+) -> (RawResponse, OrderedHit) {
     match result {
         Ok(response) => {
             let hit = if is_found(&response) {
@@ -1663,7 +1790,7 @@ fn finalize_second_result(
                 elapsed_ms = start.elapsed().as_millis(),
                 "fallback backend failed"
             );
-            (b"4\n".to_vec(), OrderedHit::None)
+            (RawResponse::NotFound, OrderedHit::None)
         }
     }
 }
@@ -1677,17 +1804,17 @@ async fn lookup_ordered(
     request: &Request<'_>,
     start: Instant,
     overall_deadline: Duration,
-) -> (Vec<u8>, OrderedHit) {
+) -> (RawResponse, OrderedHit) {
     let remaining_overall = overall_deadline.saturating_sub(start.elapsed());
     if remaining_overall.is_zero() {
         debug!("overall deadline reached before lookup, returning not found immediately");
-        return (b"4\n".to_vec(), OrderedHit::None);
+        return (RawResponse::NotFound, OrderedHit::None);
     }
 
     let first_timeout = first.timeout.min(remaining_overall);
 
     if !first_timeout.is_zero() {
-        let mut first_fut = std::pin::pin!(first.query_with_timeout(request, first_timeout));
+        let mut first_fut = std::pin::pin!(query_backend_raw(first, request, first_timeout));
 
         let hedge_fired = if remaining_overall > PRIMARY_HEDGE_DELAY
             && first_timeout > PRIMARY_HEDGE_DELAY
@@ -1721,8 +1848,9 @@ async fn lookup_ordered(
                     "first backend slow, starting hedged fallback query"
                 );
                 let mut second_fut =
-                    std::pin::pin!(second.query_with_timeout(request, second_timeout));
-                let mut second_opt: Option<Result<Vec<u8>, crate::backend::BackendError>> = None;
+                    std::pin::pin!(query_backend_raw(second, request, second_timeout));
+                let mut second_opt: Option<Result<RawResponse, crate::backend::BackendError>> =
+                    None;
 
                 let first_res = loop {
                     if second_opt.is_none() {
@@ -1755,10 +1883,10 @@ async fn lookup_ordered(
         .min(overall_deadline.saturating_sub(start.elapsed()));
     if second_timeout.is_zero() {
         debug!("overall deadline reached before fallback, returning not found immediately");
-        return (b"4\n".to_vec(), OrderedHit::None);
+        return (RawResponse::NotFound, OrderedHit::None);
     }
 
-    let second_res = second.query_with_timeout(request, second_timeout).await;
+    let second_res = query_backend_raw(second, request, second_timeout).await;
     finalize_second_result(second, start, second_res)
 }
 
@@ -1767,7 +1895,7 @@ async fn lookup_azookey_first(
     request: &Request<'_>,
     start: Instant,
     overall_deadline: Duration,
-) -> (Vec<u8>, BackendHit) {
+) -> (RawResponse, BackendHit) {
     let (resp, ordered_hit) = lookup_ordered(
         &proxy.azookey,
         &proxy.yaskkserv2,
@@ -1789,7 +1917,7 @@ async fn lookup_yaskkserv2_first(
     request: &Request<'_>,
     start: Instant,
     overall_deadline: Duration,
-) -> (Vec<u8>, BackendHit) {
+) -> (RawResponse, BackendHit) {
     let (resp, ordered_hit) = lookup_ordered(
         &proxy.yaskkserv2,
         &proxy.azookey,

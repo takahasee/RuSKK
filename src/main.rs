@@ -31,7 +31,7 @@ async fn main() -> anyhow::Result<()> {
         Some(ruskkserv::config::Command::ImportUserDict { path, send_reload }) => {
             info!("Importing frequencies from {:?}", path);
             let mut predictor = FrequencyPredictor::new_unloaded(history_path);
-            if let Err(e) = predictor.import_from_skk_dict(&path) {
+            if let Err(e) = predictor.import_from_skk_dict_file_only(&path) {
                 tracing::error!("Failed to import from skk dict: {}", e);
                 std::process::exit(1);
             }
@@ -49,7 +49,7 @@ async fn main() -> anyhow::Result<()> {
         }) => {
             let target_path = output.clone().or_else(|| history_path.clone());
             let mut predictor = FrequencyPredictor::new_unloaded(target_path.clone());
-            match predictor.init_seed(force) {
+            match predictor.init_seed_file_only(force) {
                 Ok(()) => {
                     info!(
                         path = ?target_path,
@@ -96,9 +96,21 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let mut initial_predictor = FrequencyPredictor::new(history_path.clone());
-    // seed ファイルが無い（インポート失敗を含む）場合でも文脈連動が効くよう、組み込みプリセットを適用する
-    if initial_predictor.ensure_default_context_presets() {
+    let (initial_predictor, used_builtin_presets) =
+        match FrequencyPredictor::load_with_default_presets(history_path.clone()) {
+            Ok(res) => res,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    path = ?history_path,
+                    "existing frequency data file failed to load (syntax error?) — starting fresh without modifying file"
+                );
+                let mut fallback = FrequencyPredictor::new_unloaded(history_path.clone());
+                let used = fallback.ensure_default_context_presets();
+                (fallback, used)
+            }
+        };
+    if used_builtin_presets {
         tracing::warn!(
             path = ?history_path,
             "context_frequencies is empty (seed file missing?) — using built-in default presets"
@@ -169,10 +181,12 @@ async fn reload_on_sighup(
             // ファイル読込および CompletionIndex 再構築をロック外のブロッキングスレッドで実施し、
             // リロード中にクライアントの変換・補完リクエストが停止するのを防ぐ
             let reloaded = tokio::task::spawn_blocking(move || {
-                let mut next = FrequencyPredictor::new_unloaded(Some(reload_path.clone()));
-                next.load(&reload_path)?;
-                let used_default_presets = next.ensure_default_context_presets();
-                Ok::<(FrequencyPredictor, bool), anyhow::Error>((next, used_default_presets))
+                if !reload_path.exists() {
+                    let mut next = FrequencyPredictor::new_unloaded(Some(reload_path));
+                    let used = next.ensure_default_context_presets();
+                    return Ok::<(FrequencyPredictor, bool), anyhow::Error>((next, used));
+                }
+                FrequencyPredictor::load_with_default_presets(Some(reload_path))
             })
             .await;
 

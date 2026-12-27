@@ -74,7 +74,7 @@ for name in ruskkserv.log ruskkserv.err.log yaskkserv2.log yaskkserv2.err.log im
   fi
 
   chmod 600 "$f"
-  size="$(wc -c <"$f" | tr -d ' ')"
+  size="$(/usr/bin/stat -f '%z' "$f")"
   if [ "$size" -lt "$RUSKKSERV_LOG_MAX_BYTES" ]; then
     continue
   fi

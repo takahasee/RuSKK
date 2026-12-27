@@ -40,7 +40,7 @@ do_check() {
 do_create() {
   cert_name="${1:-RuSKKserv Local Signer}"
   case "$cert_name" in
-    ""|*["$(printf '\r\n\t')"]*|*[\"\'=]*)
+    ""|*["$(printf '\r\n\t')"]*|*\"*|*\'*|*=*|*\\*|*\$*|*\#*|*\;*|*'['*|*']'*)
       echo "error: CERT_NAME に不正な文字が含まれています" >&2
       exit 1
       ;;
@@ -74,17 +74,19 @@ EOF
     -out "${tmpdir}/cert.pem" \
     -config "${tmpdir}/ext.cnf" >/dev/null 2>&1
 
-  p12_pass="$(openssl rand -hex 16)"
+  # コマンドライン引数（ps 出力）へ秘密パスフレーズ文字列を露出させない（CWE-214 対策）ため、
+  # umask 077 で保護された 0700 一時ディレクトリ内のみで短命の PKCS#12 を生成し、インポート直後に削除する
   openssl pkcs12 -export \
     -inkey "${tmpdir}/key.pem" \
     -in "${tmpdir}/cert.pem" \
     -out "${tmpdir}/cert.p12" \
-    -passout "pass:${p12_pass}" >/dev/null 2>&1
+    -passout pass: >/dev/null 2>&1
 
   /usr/bin/security import "${tmpdir}/cert.p12" \
     -k "$KEYCHAIN" \
-    -P "$p12_pass" \
+    -P "" \
     -T /usr/bin/codesign
+  rm -f "${tmpdir}/cert.p12" "${tmpdir}/key.pem"
 
   echo "証明書「${cert_name}」を ${KEYCHAIN} にインポートしました。"
   echo ""

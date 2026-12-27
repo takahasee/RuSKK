@@ -166,6 +166,62 @@ pub fn decode_euc_response_to_utf8(response: &[u8]) -> Vec<u8> {
     }
 }
 
+/// プール接続の再利用スクラッチ `out` を活用して EUC-JP バックエンド応答を UTF-8（末尾 `\n` 保証）へ変換する。
+/// - 純 ASCII（`4\n` 等、`&` を含まず末尾 `\n` 済み）の場合は `out` を使わず `response` をそのままゼロコピー返却する。
+/// - マルチバイト EUC-JP の場合は `out` の既存キャパシティへ直接 SIMD デコードし、定常時のヒープ確保をゼロ化する。
+pub(crate) fn decode_euc_response_to_utf8_scratch<'a>(
+    response: &'a [u8],
+    out: &'a mut String,
+) -> &'a [u8] {
+    if response.is_empty() {
+        out.clear();
+        out.push('\n');
+        return out.as_bytes();
+    }
+    if response.is_ascii() {
+        if response.ends_with(b"\n") && memchr::memchr(b'&', response).is_none() {
+            return response;
+        }
+        out.clear();
+        match unescape_yaskkserv2_utf8_hex(response) {
+            Cow::Borrowed(b) => {
+                if let Ok(s) = std::str::from_utf8(b) {
+                    out.push_str(s);
+                }
+            }
+            Cow::Owned(v) => {
+                if let Ok(s) = std::str::from_utf8(&v) {
+                    out.push_str(s);
+                }
+            }
+        }
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        return out.as_bytes();
+    }
+
+    out.clear();
+    let mut decoder = EUC_JP.new_decoder_without_bom_handling();
+    if let Some(max_len) = decoder.max_utf8_buffer_length(response.len()) {
+        out.reserve(max_len.saturating_add(1));
+        let _ = decoder.decode_to_string(response, out, true);
+    } else {
+        let (cow, _, _) = EUC_JP.decode(response);
+        out.push_str(&cow);
+    }
+
+    if let Cow::Owned(unescaped) = unescape_yaskkserv2_utf8_hex(out.as_bytes())
+        && let Ok(s) = String::from_utf8(unescaped)
+    {
+        *out = s;
+    }
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.as_bytes()
+}
+
 /// レスポンスバイト列から第1候補（最初の / と / の間）をゼロアロケーションで抽出
 /// NEON 128-bit SIMD (`memchr2`) により高速にデリミタを検出する。
 #[inline]
@@ -570,5 +626,28 @@ mod tests {
             String::from_utf8(decode_euc_response_to_utf8(preserved)).unwrap(),
             "1/🗾abc/&#xe29da4;/&#x1f5fe;/&#x8feac3/(concat \"&excl\\073\")/\n"
         );
+
+        // スクラッチ再利用デコードが純 ASCII (4\n) をゼロコピーで返し、EUC-JP + &#x でも完全一致すること
+        let mut scratch = String::new();
+        let miss = b"4\n";
+        let miss_out = decode_euc_response_to_utf8_scratch(miss, &mut scratch);
+        assert_eq!(miss_out, b"4\n");
+        assert_eq!(
+            miss_out.as_ptr(),
+            miss.as_ptr(),
+            "ASCII 4\\n must borrow input slice without touching scratch"
+        );
+        assert_eq!(scratch.capacity(), 0);
+
+        let mixed_out = decode_euc_response_to_utf8_scratch(&mixed, &mut scratch);
+        assert_eq!(
+            std::str::from_utf8(mixed_out).unwrap(),
+            "1/日本/二本/🗾/🇯🇵/\n"
+        );
+        let retained_cap = scratch.capacity();
+        let teki_euc = b"1/\xc5\xaa/"; // 末尾改行なしでも補完されること
+        let teki_out = decode_euc_response_to_utf8_scratch(teki_euc, &mut scratch);
+        assert_eq!(std::str::from_utf8(teki_out).unwrap(), "1/的/\n");
+        assert_eq!(scratch.capacity(), retained_cap);
     }
 }

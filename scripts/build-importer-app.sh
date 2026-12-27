@@ -20,12 +20,27 @@ expand_path() {
   esac
 }
 
-RUSKKSERV_BIN="$(expand_path "${RUSKKSERV_BIN:-${SKK_PROXY_BIN:-}}")"
+RUSKKSERV_BIN="${RUSKKSERV_BIN:-${SKK_PROXY_BIN:-}}"
+: "${RUSKKSERV_BIN:?RUSKKSERV_BIN (or SKK_PROXY_BIN) is required}"
+RUSKKSERV_BIN="$(expand_path "$RUSKKSERV_BIN")"
+
+if [ ! -x "$RUSKKSERV_BIN" ]; then
+  echo "error: ${RUSKKSERV_BIN} が見つかりません。先に cargo build --release を実行してください。" >&2
+  exit 1
+fi
 
 APP_DIR="${HOME}/Applications/RuSKKservImporter.app"
 CONTENTS_DIR="${APP_DIR}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
 
+if [ -L "$APP_DIR" ] || [ -L "$CONTENTS_DIR" ]; then
+  echo "error: ${APP_DIR} または配下がシンボリックリンクのため中止します" >&2
+  exit 1
+fi
+
+mkdir -p "$APP_DIR"
+# バンドル内の古い残留ファイルが --deep 署名対象に混入しないよう Contents をクリーン再構築する
+rm -rf "$CONTENTS_DIR"
 mkdir -p "$MACOS_DIR"
 
 # Info.plist
@@ -53,20 +68,16 @@ cat <<EOF >"${CONTENTS_DIR}/Info.plist"
 EOF
 
 # Binary copy
-if [ ! -x "$RUSKKSERV_BIN" ]; then
-  echo "error: ${RUSKKSERV_BIN} が見つかりません。先に cargo build --release を実行してください。" >&2
-  exit 1
-fi
-
 cp -p "$RUSKKSERV_BIN" "${MACOS_DIR}/RuSKKservImporter"
-chmod 755 "${MACOS_DIR}/RuSKKservImporter"
+chmod 755 "$APP_DIR" "$CONTENTS_DIR" "$MACOS_DIR" "${MACOS_DIR}/RuSKKservImporter"
+chmod 644 "${CONTENTS_DIR}/Info.plist"
 chmod -R go-w "$APP_DIR"
 
 # 署名処理: RUSKKSERV_CODESIGN_IDENTITY が指定されていれば Keychain の証明書で厳密署名する。
 # 未指定時は、再コンパイル後も macOS の TCC 権限を引き継ぐため、識別子固定の ad-hoc 署名にフォールバックする
 # （※同一マシン上の他バイナリが同 Identifier で ad-hoc 署名すれば TCC 権限を継承できるトレードオフがある）。
 if [ -n "${RUSKKSERV_CODESIGN_IDENTITY:-}" ]; then
-  if ! /usr/bin/security find-identity -v -p codesigning 2>/dev/null | grep -F "$RUSKKSERV_CODESIGN_IDENTITY" >/dev/null 2>&1; then
+  if ! /usr/bin/security find-identity -v -p codesigning 2>/dev/null | grep -F -- "$RUSKKSERV_CODESIGN_IDENTITY" >/dev/null 2>&1; then
     echo "error: 指定されたコード署名証明書が Keychain に見つかりません: ${RUSKKSERV_CODESIGN_IDENTITY}" >&2
     echo "  ./scripts/setup-codesign-cert.sh create で作成・信頼設定を行うか、--check で確認してください。" >&2
     exit 1

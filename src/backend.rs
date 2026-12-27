@@ -8,7 +8,7 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tracing::{debug, warn};
 
-use crate::encoding::decode_euc_response_to_utf8;
+use crate::encoding::decode_euc_response_to_utf8_scratch;
 use crate::protocol::{Request, encode_request_wire};
 
 const MAX_BACKEND_RESPONSE_BYTES: usize = 65536; // 64KB
@@ -21,6 +21,7 @@ const SHRUNK_SCRATCH_CAPACITY: usize = 2_048;
 struct PooledConn {
     reader: BufReader<TcpStream>,
     scratch: Vec<u8>,
+    decode_scratch: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +87,7 @@ impl Backend {
                 Ok(PooledConn {
                     reader: BufReader::new(stream),
                     scratch: Vec::with_capacity(INITIAL_SCRATCH_CAPACITY),
+                    decode_scratch: String::with_capacity(INITIAL_SCRATCH_CAPACITY),
                 })
             }
             Err(source) => Err(BackendError::Connect {
@@ -121,6 +123,10 @@ impl Backend {
         conn.scratch.clear();
         if conn.scratch.capacity() > MAX_RETAINED_SCRATCH_CAPACITY {
             conn.scratch.shrink_to(SHRUNK_SCRATCH_CAPACITY);
+        }
+        conn.decode_scratch.clear();
+        if conn.decode_scratch.capacity() > MAX_RETAINED_SCRATCH_CAPACITY {
+            conn.decode_scratch.shrink_to(SHRUNK_SCRATCH_CAPACITY);
         }
         let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() < self.max_pool_size {
@@ -184,10 +190,12 @@ impl Backend {
                         (visitor(&conn.scratch), len)
                     }
                     UpstreamEncoding::EucJp => {
-                        let decoded =
-                            ensure_trailing_newline(decode_euc_response_to_utf8(&conn.scratch));
+                        let decoded = decode_euc_response_to_utf8_scratch(
+                            &conn.scratch,
+                            &mut conn.decode_scratch,
+                        );
                         let len = decoded.len();
-                        (visitor(&decoded), len)
+                        (visitor(decoded), len)
                     }
                 };
                 self.release_conn(conn).await;
@@ -317,11 +325,4 @@ impl Backend {
             }
         }
     }
-}
-
-fn ensure_trailing_newline(mut response: Vec<u8>) -> Vec<u8> {
-    if !response.ends_with(b"\n") {
-        response.push(b'\n');
-    }
-    response
 }
