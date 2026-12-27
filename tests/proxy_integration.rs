@@ -43,7 +43,7 @@ async fn test_proxy_ranks_by_seed_frequency() {
     // seed データの単語頻度を手動設定（~/.ruskkserv-frequency.json に相当）
     let mut predictor = FrequencyPredictor::new(None);
     predictor.frequencies.insert("KiRu".to_string(), {
-        let mut m = HashMap::new();
+        let mut m = HashMap::default();
         m.insert("着る".to_string(), 10);
         m
     });
@@ -908,7 +908,7 @@ async fn test_proxy_context_ranking_promotes_candidates() {
     let mut predictor = FrequencyPredictor::new(None);
     // 固定頻度: 着=3, 切=2, 伐=1
     predictor.frequencies.insert("きr".to_string(), {
-        let mut m = HashMap::new();
+        let mut m = HashMap::default();
         m.insert("着".to_string(), 3);
         m.insert("切".to_string(), 2);
         m.insert("伐".to_string(), 1);
@@ -916,17 +916,17 @@ async fn test_proxy_context_ranking_promotes_candidates() {
     });
     // 文脈共起: 肉->切る, 服->着る, 木->伐る
     predictor.context_frequencies.insert("肉".to_string(), {
-        let mut m = HashMap::new();
+        let mut m = HashMap::default();
         m.insert("切る".to_string(), 10);
         m
     });
     predictor.context_frequencies.insert("服".to_string(), {
-        let mut m = HashMap::new();
+        let mut m = HashMap::default();
         m.insert("着る".to_string(), 10);
         m
     });
     predictor.context_frequencies.insert("木".to_string(), {
-        let mut m = HashMap::new();
+        let mut m = HashMap::default();
         m.insert("伐る".to_string(), 10);
         m
     });
@@ -1060,14 +1060,14 @@ async fn test_proxy_context_ranking_disabled() {
     let mut predictor = FrequencyPredictor::new(None);
     // 固定頻度: 着=3, 切=2, 伐=1
     predictor.frequencies.insert("きr".to_string(), {
-        let mut m = HashMap::new();
+        let mut m = HashMap::default();
         m.insert("着".to_string(), 3);
         m.insert("切".to_string(), 2);
         m.insert("伐".to_string(), 1);
         m
     });
     predictor.context_frequencies.insert("肉".to_string(), {
-        let mut m = HashMap::new();
+        let mut m = HashMap::default();
         m.insert("切る".to_string(), 10);
         m
     });
@@ -1162,20 +1162,20 @@ async fn test_proxy_context_protected_against_completion_burst() {
 
     let mut predictor = FrequencyPredictor::new(None);
     predictor.frequencies.insert("きr".to_string(), {
-        let mut m = HashMap::new();
+        let mut m = HashMap::default();
         m.insert("着".to_string(), 3);
         m.insert("切".to_string(), 2);
         m.insert("伐".to_string(), 1);
         m
     });
     predictor.context_frequencies.insert("肉".to_string(), {
-        let mut m = HashMap::new();
+        let mut m = HashMap::default();
         m.insert("切る".to_string(), 10);
         m
     });
     // 日本語に対しては別の単語（仮）
     predictor.context_frequencies.insert("日本語".to_string(), {
-        let mut m = HashMap::new();
+        let mut m = HashMap::default();
         m.insert("着る".to_string(), 50);
         m
     });
@@ -1803,7 +1803,7 @@ async fn test_proxy_okuri_nashi_demotes_fragments_and_merges_fallback() {
 
     let mut predictor = FrequencyPredictor::new(None);
     predictor.frequencies.insert("みぎや".to_string(), {
-        let mut m = HashMap::new();
+        let mut m = HashMap::default();
         m.insert("→".to_string(), 1);
         m
     });
@@ -2552,24 +2552,24 @@ async fn test_proxy_yaskkserv2_first_unpacks_bracket_block_and_ranks_with_contex
 
     let mut predictor = FrequencyPredictor::new(None);
     predictor.frequencies.insert("きr".to_string(), {
-        let mut m = HashMap::new();
+        let mut m = HashMap::default();
         m.insert("着".to_string(), 3);
         m.insert("切".to_string(), 2);
         m.insert("伐".to_string(), 1);
         m
     });
     predictor.context_frequencies.insert("肉".to_string(), {
-        let mut m = HashMap::new();
+        let mut m = HashMap::default();
         m.insert("切る".to_string(), 10);
         m
     });
     predictor.context_frequencies.insert("服".to_string(), {
-        let mut m = HashMap::new();
+        let mut m = HashMap::default();
         m.insert("着る".to_string(), 10);
         m
     });
     predictor.context_frequencies.insert("木".to_string(), {
-        let mut m = HashMap::new();
+        let mut m = HashMap::default();
         m.insert("伐る".to_string(), 10);
         m
     });
@@ -3131,7 +3131,7 @@ async fn test_proxy_lookup_cache_normalizes_unregistered_context_keys() {
 
     let mut predictor = FrequencyPredictor::new(None);
     predictor.context_frequencies.insert("服".to_string(), {
-        let mut m = HashMap::new();
+        let mut m = HashMap::default();
         m.insert("着る".to_string(), 10);
         m
     });
@@ -3247,12 +3247,12 @@ async fn test_proxy_context_ranking_tracks_registered_non_kanji_context() {
 
     let mut predictor = FrequencyPredictor::new(None);
     predictor.context_frequencies.insert("カーディガン".to_string(), {
-        let mut m = HashMap::new();
+        let mut m = HashMap::default();
         m.insert("着る".to_string(), 6);
         m
     });
     predictor.context_frequencies.insert("USB".to_string(), {
-        let mut m = HashMap::new();
+        let mut m = HashMap::default();
         m.insert("挿す".to_string(), 10);
         m
     });
@@ -3374,7 +3374,7 @@ async fn test_proxy_completion_ranks_and_injects_frequency_and_context() {
 
     let mut predictor = FrequencyPredictor::new(None);
     predictor.frequencies.insert("かいしゃ".to_string(), {
-        let mut m = HashMap::new();
+        let mut m = HashMap::default();
         m.insert("会社".to_string(), 3);
         m
     });
@@ -3500,12 +3500,12 @@ async fn test_proxy_completion_immediately_followed_by_fast_lookup_preserves_con
 
     let mut predictor = FrequencyPredictor::new(None);
     predictor.context_frequencies.insert("病院".to_string(), {
-        let mut m = HashMap::new();
+        let mut m = HashMap::default();
         m.insert("診る".to_string(), 10);
         m
     });
     predictor.context_frequencies.insert("肉".to_string(), {
-        let mut m = HashMap::new();
+        let mut m = HashMap::default();
         m.insert("切る".to_string(), 10);
         m
     });
@@ -3743,12 +3743,12 @@ async fn test_proxy_lookup_cache_coalesces_non_matching_context_entries() {
 
     let mut predictor = FrequencyPredictor::new(None);
     predictor.context_frequencies.insert("服".to_string(), {
-        let mut m = HashMap::new();
+        let mut m = HashMap::default();
         m.insert("着る".to_string(), 10);
         m
     });
     predictor.context_frequencies.insert("時間".to_string(), {
-        let mut m = HashMap::new();
+        let mut m = HashMap::default();
         m.insert("計る".to_string(), 10);
         m
     });
@@ -3894,12 +3894,12 @@ async fn test_proxy_morphological_context_and_completion_okuri_caches() {
 
     let mut predictor = FrequencyPredictor::new(None);
     predictor.context_frequencies.insert("肉".to_string(), {
-        let mut m = HashMap::new();
+        let mut m = HashMap::default();
         m.insert("切る".to_string(), 10);
         m
     });
     predictor.frequencies.insert("かいしゃ".to_string(), {
-        let mut m = HashMap::new();
+        let mut m = HashMap::default();
         m.insert("会社".to_string(), 5);
         m
     });

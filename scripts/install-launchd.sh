@@ -58,6 +58,7 @@ load_config() {
   esac
   LOG_DIR="$(expand_path "${LOG_DIR:-${HOME}/Library/Logs/ruskkserv}")"
   WAIT_SCRIPT="${ROOT}/scripts/wait-and-run-ruskkserv.sh"
+  ROTATE_LOGS_SCRIPT="${ROOT}/scripts/rotate-logs.sh"
   IMPORTER_APP="${HOME}/Applications/RuSKKservImporter.app"
   IMPORTER_APP_BIN="${IMPORTER_APP}/Contents/MacOS/RuSKKservImporter"
   RUSKKSERV_OKURI_EXPANSION="${RUSKKSERV_OKURI_EXPANSION:-1}"
@@ -115,6 +116,7 @@ render_plist() {
   esc_yaskkserv2_cache="$(escape_plist_sed "$YASKKSERV2_GOOGLE_CACHE")"
   esc_yaskkserv2_google_input="$(escape_plist_sed "$YASKKSERV2_GOOGLE_JAPANESE_INPUT")"
   esc_wait_script="$(escape_plist_sed "$WAIT_SCRIPT")"
+  esc_rotate_script="$(escape_plist_sed "$ROTATE_LOGS_SCRIPT")"
   esc_importer_app_bin="$(escape_plist_sed "$IMPORTER_APP_BIN")"
   esc_log_dir="$(escape_plist_sed "$LOG_DIR")"
   esc_okuri="$(escape_plist_sed "$RUSKKSERV_OKURI_EXPANSION")"
@@ -141,6 +143,7 @@ render_plist() {
     -e "s|@YASKKSERV2_GOOGLE_JAPANESE_INPUT@|${esc_yaskkserv2_google_input}|g" \
     -e "$midashi_utf8_sed" \
     -e "s|@WAIT_SCRIPT@|${esc_wait_script}|g" \
+    -e "s|@ROTATE_LOGS_SCRIPT@|${esc_rotate_script}|g" \
     -e "s|@IMPORTER_APP_BIN@|${esc_importer_app_bin}|g" \
     -e "s|@LOG_DIR@|${esc_log_dir}|g" \
     -e "s|@RUSKKSERV_OKURI_EXPANSION@|${esc_okuri}|g" \
@@ -174,7 +177,7 @@ do_install() {
   if [ -f "$YASKKSERV2_GOOGLE_CACHE" ]; then
     chmod 600 "$YASKKSERV2_GOOGLE_CACHE"
   fi
-  chmod +x "$WAIT_SCRIPT" "${ROOT}/scripts/build-importer-app.sh"
+  chmod +x "$WAIT_SCRIPT" "$ROTATE_LOGS_SCRIPT" "${ROOT}/scripts/build-importer-app.sh" "${ROOT}/scripts/setup-codesign-cert.sh"
 
   # 旧 skk-proxy 関連の登録をクリーンアップ
   for old_label in com.skkproxy.azookey com.skkproxy.skkserv com.skkproxy.yaskkserv2; do
@@ -186,6 +189,8 @@ do_install() {
     "${LAUNCH_AGENTS}/com.ruskkserv.yaskkserv2.plist"
   render_plist "${ROOT}/launchd/com.ruskkserv.skkserv.plist" \
     "${LAUNCH_AGENTS}/com.ruskkserv.skkserv.plist"
+  render_plist "${ROOT}/launchd/com.ruskkserv.rotate-logs.plist" \
+    "${LAUNCH_AGENTS}/com.ruskkserv.rotate-logs.plist"
 
   bootout_if_loaded "com.ruskkserv.yaskkserv2"
   # 旧デーモン化プロセスが残っている場合のみ自 UID 限定で停止し、ポート解放を待機する
@@ -199,11 +204,14 @@ do_install() {
     wait_tries=$((wait_tries + 1))
   done
   bootout_if_loaded "com.ruskkserv.skkserv"
+  bootout_if_loaded "com.ruskkserv.rotate-logs"
 
   launchctl enable "$DOMAIN/com.ruskkserv.yaskkserv2" 2>/dev/null || true
   launchctl bootstrap "$DOMAIN" "${LAUNCH_AGENTS}/com.ruskkserv.yaskkserv2.plist"
   launchctl enable "$DOMAIN/com.ruskkserv.skkserv" 2>/dev/null || true
   launchctl bootstrap "$DOMAIN" "${LAUNCH_AGENTS}/com.ruskkserv.skkserv.plist"
+  launchctl enable "$DOMAIN/com.ruskkserv.rotate-logs" 2>/dev/null || true
+  launchctl bootstrap "$DOMAIN" "${LAUNCH_AGENTS}/com.ruskkserv.rotate-logs.plist"
 
   if [ -n "$MACSKK_USER_DICT_PATH" ]; then
     "${ROOT}/scripts/build-importer-app.sh"
@@ -222,7 +230,7 @@ do_install() {
 }
 
 do_uninstall() {
-  for label in com.ruskkserv.skkserv com.ruskkserv.yaskkserv2 com.ruskkserv.import-user-dict com.skkproxy.skkserv com.skkproxy.yaskkserv2 com.skkproxy.azookey; do
+  for label in com.ruskkserv.skkserv com.ruskkserv.yaskkserv2 com.ruskkserv.import-user-dict com.ruskkserv.rotate-logs com.skkproxy.skkserv com.skkproxy.yaskkserv2 com.skkproxy.azookey; do
     bootout_if_loaded "$label"
     rm -f "${LAUNCH_AGENTS}/${label}.plist"
   done
@@ -231,7 +239,7 @@ do_uninstall() {
 }
 
 do_status() {
-  for label in com.ruskkserv.yaskkserv2 com.ruskkserv.skkserv com.ruskkserv.import-user-dict; do
+  for label in com.ruskkserv.yaskkserv2 com.ruskkserv.skkserv com.ruskkserv.import-user-dict com.ruskkserv.rotate-logs; do
     if launchctl print "${DOMAIN}/${label}" >/dev/null 2>&1; then
       echo "${label}: loaded"
     else

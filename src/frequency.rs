@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -27,10 +26,10 @@ pub struct CompletionIndex {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct FrequencyPredictor {
     /// 見出し語 → (候補 → 出現回数) のマッピング
-    pub frequencies: HashMap<String, HashMap<String, u64>>,
+    pub frequencies: FxHashMap<String, FxHashMap<String, u64>>,
     /// 文脈語（漢字/単語） → (候補 → 共起回数) のマッピング
     #[serde(default)]
-    pub context_frequencies: HashMap<String, HashMap<String, u64>>,
+    pub context_frequencies: FxHashMap<String, FxHashMap<String, u64>>,
     #[serde(skip)]
     pub storage_path: Option<PathBuf>,
     #[serde(skip)]
@@ -40,8 +39,8 @@ pub struct FrequencyPredictor {
 impl FrequencyPredictor {
     pub fn new(storage_path: Option<PathBuf>) -> Self {
         let mut predictor = Self {
-            frequencies: HashMap::new(),
-            context_frequencies: HashMap::new(),
+            frequencies: FxHashMap::default(),
+            context_frequencies: FxHashMap::default(),
             storage_path: None,
             completion_index: CompletionIndex::default(),
         };
@@ -62,8 +61,8 @@ impl FrequencyPredictor {
     /// `init-seed` や `import-user-dict` など、直後に生データ読込・上書きを行う CLI サブコマンド用。
     pub fn new_unloaded(storage_path: Option<PathBuf>) -> Self {
         Self {
-            frequencies: HashMap::new(),
-            context_frequencies: HashMap::new(),
+            frequencies: FxHashMap::default(),
+            context_frequencies: FxHashMap::default(),
             storage_path,
             completion_index: CompletionIndex::default(),
         }
@@ -302,7 +301,7 @@ impl FrequencyPredictor {
 
     /// context_frequencies から文脈マップを取得する（空マップは None として扱う）。
     /// 完全一致を $O(1)$ で最優先し、未登録の複合語・助詞付きフレーズの場合は形態素解析の右主辞へフォールバックする。
-    fn get_context_map<'a>(&'a self, ctx: &str) -> Option<&'a HashMap<String, u64>> {
+    fn get_context_map<'a>(&'a self, ctx: &str) -> Option<&'a FxHashMap<String, u64>> {
         if self.context_frequencies.is_empty() || ctx.is_empty() {
             return None;
         }
@@ -391,7 +390,7 @@ impl FrequencyPredictor {
 
     /// frequencies から見出し語マップを取得する（空マップは None として扱う）。
     /// ASCII 大文字を含む場合（例: "てだR"）は小文字化（"てだr"）でも検索を試行する。
-    fn get_freq_map<'a>(&'a self, midashi: &str) -> Option<&'a HashMap<String, u64>> {
+    fn get_freq_map<'a>(&'a self, midashi: &str) -> Option<&'a FxHashMap<String, u64>> {
         if let Some(map) = self.frequencies.get(midashi).filter(|m| !m.is_empty()) {
             return Some(map);
         }
@@ -509,7 +508,7 @@ impl FrequencyPredictor {
         } else {
             None
         };
-        let multi_ctx_maps: Vec<&HashMap<String, u64>> =
+        let multi_ctx_maps: Vec<&FxHashMap<String, u64>> =
             if context.len() > 1 && !self.context_frequencies.is_empty() {
                 context
                     .iter()
@@ -685,8 +684,8 @@ impl FrequencyPredictor {
         // 2. context_frequencies から文脈名詞・ターゲットの読みを解決し、
         //    基礎スコア・順方向連想・逆方向連想・同一ターゲット共有クラスタを構築
         //    target_clusters: ターゲット語 -> Vec<(文脈語, 文脈語の読み[2文字以上のみSome], スコア)>
-        let mut target_clusters: HashMap<String, Vec<(String, Option<String>, u64)>> =
-            HashMap::new();
+        let mut target_clusters: FxHashMap<String, Vec<(String, Option<String>, u64)>> =
+            FxHashMap::default();
 
         for (ctx_word, targets_map) in &self.context_frequencies {
             if targets_map.is_empty() {
@@ -1037,7 +1036,7 @@ fn read_file_with_limit(path: &Path, max_bytes: u64) -> anyhow::Result<Vec<u8>> 
 /// マップからスコアを取得する。
 /// expand_aliases() によりロード時にエイリアスが展開済みのため、O(1) の HashMap::get のみで完結する。
 #[inline]
-fn get_score(map: &HashMap<String, u64>, target: &str) -> u64 {
+fn get_score(map: &FxHashMap<String, u64>, target: &str) -> u64 {
     map.get(target).copied().unwrap_or(0)
 }
 
@@ -1077,7 +1076,7 @@ fn okuri_stem_aliases(word: &str) -> Vec<&str> {
 
 /// スコア 0 のエントリおよび空となった内側マップを除去する。
 /// ロード時・プリセット適用後にメモリ上のデータを正規化し、無効なルールが文脈判定やキャッシュを汚染するのを防ぐ。
-fn prune_zero_and_empty_maps(map: &mut HashMap<String, HashMap<String, u64>>) {
+fn prune_zero_and_empty_maps(map: &mut FxHashMap<String, FxHashMap<String, u64>>) {
     map.retain(|_, inner| {
         inner.retain(|_, &mut score| score > 0);
         !inner.is_empty()
@@ -1086,7 +1085,7 @@ fn prune_zero_and_empty_maps(map: &mut HashMap<String, HashMap<String, u64>>) {
 
 /// frequencies マップの内部マップに送りあり語幹エイリアスを展開する。
 /// 例: {"切る": 3} に対して "切" をキーとして同スコアを追加（既存値がある場合は大きい方を採用）。
-fn expand_map_aliases(map: &mut HashMap<String, HashMap<String, u64>>) {
+fn expand_map_aliases(map: &mut FxHashMap<String, FxHashMap<String, u64>>) {
     for inner in map.values_mut() {
         expand_inner_aliases(inner);
     }
@@ -1095,14 +1094,14 @@ fn expand_map_aliases(map: &mut HashMap<String, HashMap<String, u64>>) {
 /// context_frequencies マップのキー側とバリュー側の両方に送りあり語幹エイリアスを展開する。
 /// キー側: "切る" があれば "切" でも同じマップを参照できるようにエントリを追加（漢字熟語 "時間" → "時" などは展開しない）。
 /// バリュー側: 各内部マップの値にも送りあり語幹エイリアスを展開。
-fn expand_context_map_aliases(ctx_map: &mut HashMap<String, HashMap<String, u64>>) {
+fn expand_context_map_aliases(ctx_map: &mut FxHashMap<String, FxHashMap<String, u64>>) {
     // 1. バリュー側のエイリアス展開
     for inner in ctx_map.values_mut() {
         expand_inner_aliases(inner);
     }
 
     // 2. キー側のエイリアス展開: "切る" があれば語幹 "切" でも参照できるようにする
-    let mut aliases: Vec<(String, HashMap<String, u64>)> = Vec::new();
+    let mut aliases: Vec<(String, FxHashMap<String, u64>)> = Vec::new();
     for (k, v) in ctx_map.iter() {
         for stem in okuri_stem_aliases(k) {
             if !ctx_map.contains_key(stem) {
@@ -1122,7 +1121,7 @@ fn expand_context_map_aliases(ctx_map: &mut HashMap<String, HashMap<String, u64>
 
 /// 内部マップ（候補 → スコア）に対して送りあり語幹エイリアスを双方向に展開する。
 /// 例: {"切る": 3} ↔ {"切": 3}（既存値がある場合は大きい方を採用）。
-fn expand_inner_aliases(inner: &mut HashMap<String, u64>) {
+fn expand_inner_aliases(inner: &mut FxHashMap<String, u64>) {
     let mut aliases = Vec::new();
     for (k, &score) in inner.iter() {
         for stem in okuri_stem_aliases(k) {
@@ -1269,7 +1268,7 @@ mod tests {
 
         // seed データを直接設定（手動編集を模倣）
         predictor.frequencies.insert("あい".to_string(), {
-            let mut m = HashMap::new();
+            let mut m = FxHashMap::default();
             m.insert("相".to_string(), 2);
             m.insert("藍".to_string(), 7);
             m
@@ -1288,17 +1287,17 @@ mod tests {
 
         // seed データを直接設定（手動編集を模倣）
         predictor.context_frequencies.insert("肉".to_string(), {
-            let mut m = HashMap::new();
+            let mut m = FxHashMap::default();
             m.insert("切る".to_string(), 3);
             m
         });
         predictor.context_frequencies.insert("服".to_string(), {
-            let mut m = HashMap::new();
+            let mut m = FxHashMap::default();
             m.insert("着る".to_string(), 2);
             m
         });
         predictor.context_frequencies.insert("木".to_string(), {
-            let mut m = HashMap::new();
+            let mut m = FxHashMap::default();
             m.insert("伐る".to_string(), 4);
             m
         });
@@ -1327,7 +1326,7 @@ mod tests {
 
         // 4. 文脈キー側の柔軟照合: 辞書キーが「切る」でも、文脈が語幹「切」でヒットすること
         predictor.context_frequencies.insert("切る".to_string(), {
-            let mut m = HashMap::new();
+            let mut m = FxHashMap::default();
             m.insert("包丁".to_string(), 10);
             m
         });
@@ -1356,7 +1355,7 @@ mod tests {
         let mut predictor = FrequencyPredictor::new(Some(json_file.path().to_path_buf()));
         // 既存の context_frequencies が保持されることを確認するため追加
         predictor.context_frequencies.insert("肉".to_string(), {
-            let mut m = HashMap::new();
+            let mut m = FxHashMap::default();
             m.insert("切".to_string(), 10);
             m
         });
@@ -1452,20 +1451,20 @@ mod tests {
         // ユーザー辞書順: 「謎造語ユーザー語」=3 > 「時間」=2 > 「時間;注釈」等
         // 非文脈時はシステム辞書・注釈ボーナス（100点）があってもユーザー辞書順が最優先で維持されること
         predictor.frequencies.insert("きr".to_string(), {
-            let mut m = HashMap::new();
+            let mut m = FxHashMap::default();
             m.insert("着".to_string(), 3);
             m.insert("切".to_string(), 2);
             m.insert("伐".to_string(), 1);
             m
         });
         predictor.frequencies.insert("てすと".to_string(), {
-            let mut m = HashMap::new();
+            let mut m = FxHashMap::default();
             m.insert("謎造語xyz".to_string(), 2);
             m.insert("時間".to_string(), 1);
             m
         });
         predictor.context_frequencies.insert("肉".to_string(), {
-            let mut m = HashMap::new();
+            let mut m = FxHashMap::default();
             m.insert("切る".to_string(), 10);
             m
         });
@@ -1571,10 +1570,27 @@ mod tests {
                 .unwrap_or(0),
             10
         );
-        // 手動作成アンカープリセット（751 キー / 849 ペア、送り仮名語幹展開後 783 キー）および主要同音グループが含まれ、
+        // 手動作成アンカープリセット（787 キー / 900 ペア、送り仮名語幹展開後 819 キー）および主要同音グループが含まれ、
         // スコア 10 未満の自動生成データが混入していないことを検証する
-        assert_eq!(raw_saved.context_frequencies.len(), 751);
-        assert_eq!(reloaded.context_frequencies.len(), 783);
+        assert_eq!(raw_saved.context_frequencies.len(), 787);
+        assert_eq!(reloaded.context_frequencies.len(), 819);
+        assert_eq!(
+            reloaded
+                .context_frequencies
+                .get("豚肉")
+                .and_then(|m| m.get("切"))
+                .copied(),
+            Some(10)
+        );
+        assert_eq!(
+            reloaded
+                .context_frequencies
+                .get("冬服")
+                .and_then(|m| m.get("着"))
+                .copied(),
+            Some(10)
+        );
+        assert_eq!(reloaded.resolve_context_key("烏龍茶"), Some("茶"));
         assert_eq!(
             reloaded
                 .context_frequencies
@@ -1661,7 +1677,7 @@ mod tests {
 
         // 文脈ルールがある場合は true
         predictor.context_frequencies.insert("服".to_string(), {
-            let mut m = HashMap::new();
+            let mut m = FxHashMap::default();
             m.insert("着る".to_string(), 10);
             m
         });
@@ -1672,7 +1688,7 @@ mod tests {
 
         // 単語頻度ルールがある場合は true
         predictor.frequencies.insert("あい".to_string(), {
-            let mut m = HashMap::new();
+            let mut m = FxHashMap::default();
             m.insert("愛".to_string(), 5);
             m
         });
@@ -1684,7 +1700,7 @@ mod tests {
     fn test_tedare_ranking() {
         let mut predictor = FrequencyPredictor::new(None);
         predictor.frequencies.insert("てだr".to_string(), {
-            let mut m = HashMap::new();
+            let mut m = FxHashMap::default();
             m.insert("手練".to_string(), 2);
             m.insert("手".to_string(), 2);
             m
@@ -1747,7 +1763,7 @@ mod tests {
 
         // 2. 「みぎや」: 両方とも大辞林未掲載でも、送り仮名・助詞混じり断片 "右や" より純粋な漢字・記号 ("→", "右矢") が優先される
         predictor.frequencies.insert("みぎや".to_string(), {
-            let mut m = HashMap::new();
+            let mut m = FxHashMap::default();
             m.insert("→".to_string(), 1);
             m
         });
@@ -1778,31 +1794,31 @@ mod tests {
     fn test_expand_aliases_only_strips_trailing_okurigana_not_noun_prefixes() {
         let mut predictor = FrequencyPredictor::new(None);
         predictor.frequencies.insert("ぎょこう".to_string(), {
-            let mut m = HashMap::new();
+            let mut m = FxHashMap::default();
             m.insert("漁港".to_string(), 1);
             m
         });
         predictor.frequencies.insert("よみこm".to_string(), {
-            let mut m = HashMap::new();
+            let mut m = FxHashMap::default();
             m.insert("読み込".to_string(), 1);
             m
         });
         predictor.context_frequencies.insert("時間".to_string(), {
-            let mut m = HashMap::new();
+            let mut m = FxHashMap::default();
             m.insert("割く".to_string(), 10);
             m
         });
         predictor
             .context_frequencies
             .insert("ヘリコプター".to_string(), {
-                let mut m = HashMap::new();
+                let mut m = FxHashMap::default();
                 m.insert("飛ばす".to_string(), 10);
                 m
             });
         predictor
             .context_frequencies
             .insert("確認する".to_string(), {
-                let mut m = HashMap::new();
+                let mut m = FxHashMap::default();
                 m.insert("事項".to_string(), 10);
                 m
             });
@@ -1893,12 +1909,12 @@ mod tests {
 
         let mut predictor = FrequencyPredictor::new_unloaded(Some(path.clone()));
         predictor.frequencies.insert("てすと".to_string(), {
-            let mut m = HashMap::new();
+            let mut m = FxHashMap::default();
             m.insert("テスト".to_string(), u64::MAX);
             m
         });
         predictor.context_frequencies.insert("文脈".to_string(), {
-            let mut m = HashMap::new();
+            let mut m = FxHashMap::default();
             m.insert("テスト".to_string(), u64::MAX);
             m
         });
@@ -1941,12 +1957,12 @@ mod tests {
         assert!(!predictor.has_context_rules("未登録語"));
 
         predictor.context_frequencies.insert("服".to_string(), {
-            let mut m = HashMap::new();
+            let mut m = FxHashMap::default();
             m.insert("着る".to_string(), 10);
             m
         });
         predictor.context_frequencies.insert("確認する".to_string(), {
-            let mut m = HashMap::new();
+            let mut m = FxHashMap::default();
             m.insert("事項".to_string(), 10);
             m
         });
@@ -1962,12 +1978,12 @@ mod tests {
         let mut predictor = FrequencyPredictor::new(None);
         // 1. 個人頻度 (frequencies) の登録
         predictor.frequencies.insert("かいしゃ".to_string(), {
-            let mut m = HashMap::new();
+            let mut m = FxHashMap::default();
             m.insert("会社".to_string(), 3);
             m
         });
         predictor.frequencies.insert("こんかい".to_string(), {
-            let mut m = HashMap::new();
+            let mut m = FxHashMap::default();
             m.insert("今回".to_string(), 2);
             m
         });
@@ -2053,17 +2069,17 @@ mod tests {
         let mut predictor = FrequencyPredictor::new(None);
         predictor
             .context_frequencies
-            .insert("空マップ".to_string(), HashMap::new());
+            .insert("空マップ".to_string(), FxHashMap::default());
         predictor.context_frequencies.insert("ゼロのみ".to_string(), {
-            let mut m = HashMap::new();
+            let mut m = FxHashMap::default();
             m.insert("候補".to_string(), 0);
             m
         });
         predictor
             .frequencies
-            .insert("から".to_string(), HashMap::new());
+            .insert("から".to_string(), FxHashMap::default());
         predictor.frequencies.insert("てすと".to_string(), {
-            let mut m = HashMap::new();
+            let mut m = FxHashMap::default();
             m.insert("テスト".to_string(), 0);
             m
         });
@@ -2084,7 +2100,7 @@ mod tests {
         // 手動設定で 0 エントリのみを入れて expand_aliases() を呼ぶと除去されること
         let mut p2 = FrequencyPredictor::new(None);
         p2.context_frequencies.insert("無".to_string(), {
-            let mut m = HashMap::new();
+            let mut m = FxHashMap::default();
             m.insert("零".to_string(), 0);
             m
         });
@@ -2094,12 +2110,12 @@ mod tests {
 
         // 複数文脈の u64::MAX 加算でもオーバーフローパニックせず context_matched が正しく判定されること
         p2.context_frequencies.insert("文脈A".to_string(), {
-            let mut m = HashMap::new();
+            let mut m = FxHashMap::default();
             m.insert("標的".to_string(), u64::MAX);
             m
         });
         p2.context_frequencies.insert("文脈B".to_string(), {
-            let mut m = HashMap::new();
+            let mut m = FxHashMap::default();
             m.insert("標的".to_string(), u64::MAX);
             m
         });

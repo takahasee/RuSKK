@@ -200,7 +200,7 @@ impl Proxy {
                 let req_lookup = Request::Lookup("あ".as_bytes());
                 let _ = warmup_proxy
                     .yaskkserv2
-                    .query_with_timeout(&req_lookup, Duration::from_millis(500))
+                    .query_with_visitor(&req_lookup, Duration::from_millis(500), |_| ())
                     .await;
                 debug!("yaskkserv2 connection warmup complete");
             });
@@ -212,7 +212,7 @@ impl Proxy {
                 let req_lookup = Request::Lookup("あ".as_bytes());
                 if warmup_proxy
                     .azookey
-                    .query_with_timeout(&req_lookup, Duration::from_secs(3))
+                    .query_with_visitor(&req_lookup, Duration::from_secs(3), |_| ())
                     .await
                     .is_ok()
                 {
@@ -233,7 +233,7 @@ impl Proxy {
                         let req_comp = Request::Completion(kana);
                         let _ = warmup_proxy
                             .azookey
-                            .query_with_timeout(&req_comp, Duration::from_millis(500))
+                            .query_with_visitor(&req_comp, Duration::from_millis(500), |_| ())
                             .await;
                     }
                     debug!("azookey backend lookup and completion warmup complete");
@@ -416,9 +416,11 @@ async fn handle_client(
                         if !has_multiple_candidates(&no_ctx.response) {
                             return Some(no_ctx);
                         }
-                        let cands = parse_candidates_borrowed(&no_ctx.response);
                         let guard = proxy.predictor.read().unwrap_or_else(|e| e.into_inner());
-                        if !guard.any_candidate_matches_context(ctx_str, cands.iter().copied()) {
+                        if !guard.any_candidate_matches_context(
+                            ctx_str,
+                            crate::encoding::iter_candidates_borrowed(&no_ctx.response),
+                        ) {
                             Some(no_ctx)
                         } else {
                             None
@@ -771,45 +773,44 @@ async fn filter_okuri_nashi_candidates<'a>(
         }
 
         let req = Request::Lookup(ari_midashi.as_bytes());
-        let Ok(resp) = proxy
+        let Ok(built) = proxy
             .yaskkserv2
-            .query_with_timeout(&req, probe_timeout)
+            .query_with_visitor(&req, probe_timeout, |resp| {
+                if !is_found(resp) {
+                    return None;
+                }
+                let ari_cands = crate::encoding::parse_candidates_unpacked_borrowed(resp);
+                let mut ari_stems = FxHashSet::with_capacity_and_hasher(
+                    ari_cands.len(),
+                    FxBuildHasher::default(),
+                );
+                let mut ari_skeletons = FxHashSet::with_capacity_and_hasher(
+                    ari_cands.len(),
+                    FxBuildHasher::default(),
+                );
+                for raw in ari_cands {
+                    let clean = crate::frequency::clean_candidate(raw);
+                    if !clean.is_empty() {
+                        ari_stems.insert(clean.to_string());
+                        let skel = crate::okuri::extract_kanji_skeleton(clean);
+                        if !skel.is_empty() {
+                            ari_skeletons.insert(skel);
+                        }
+                    }
+                }
+                if ari_stems.is_empty() {
+                    None
+                } else {
+                    Some(Arc::new(CachedOkuriProbe {
+                        stems: ari_stems,
+                        skeletons: ari_skeletons,
+                    }))
+                }
+            })
             .await
         else {
             // 一時タイムアウト・エラー時はネガティブキャッシュせずそのまま返す
             return cands;
-        };
-
-        let built = if is_found(&resp) {
-            let ari_cands = crate::encoding::parse_candidates_unpacked_borrowed(&resp);
-            let mut ari_stems = FxHashSet::with_capacity_and_hasher(
-                ari_cands.len(),
-                FxBuildHasher::default(),
-            );
-            let mut ari_skeletons = FxHashSet::with_capacity_and_hasher(
-                ari_cands.len(),
-                FxBuildHasher::default(),
-            );
-            for raw in ari_cands {
-                let clean = crate::frequency::clean_candidate(raw);
-                if !clean.is_empty() {
-                    ari_stems.insert(clean.to_string());
-                    let skel = crate::okuri::extract_kanji_skeleton(clean);
-                    if !skel.is_empty() {
-                        ari_skeletons.insert(skel);
-                    }
-                }
-            }
-            if ari_stems.is_empty() {
-                None
-            } else {
-                Some(Arc::new(CachedOkuriProbe {
-                    stems: ari_stems,
-                    skeletons: ari_skeletons,
-                }))
-            }
-        } else {
-            None
         };
         proxy
             .lookup_cache
@@ -959,7 +960,11 @@ async fn expand_azookey_okuri(
         let backend = azookey.clone();
         join_set.spawn(async move {
             let okuri_req = Request::Lookup(var.query_midashi.as_bytes());
-            let res = backend.query_with_timeout(&okuri_req, okuri_timeout).await;
+            let res = backend
+                .query_with_visitor(&okuri_req, okuri_timeout, |resp| {
+                    is_found(resp).then(|| resp.to_vec())
+                })
+                .await;
             (idx, res, var)
         });
     }
@@ -973,12 +978,11 @@ async fn expand_azookey_okuri(
     // 活用の優先順位（order_suffixes_for_stem）を保持するため、元のインデックス順に整列
     query_results.sort_by_key(|(idx, _, _)| *idx);
 
-    let mut all_stem_cands: Vec<String> = Vec::new();
-    for (_, res, var) in query_results {
-        if let Ok(okuri_resp) = res
-            && is_found(&okuri_resp)
-        {
-            let raw_cands = parse_candidates_borrowed(&okuri_resp);
+    let mut unique_stems: Vec<&str> = Vec::new();
+    let mut seen: Option<FxHashSet<&str>> = None;
+    for (_, res, var) in &query_results {
+        if let Ok(Some(okuri_resp)) = res {
+            let raw_cands = parse_candidates_borrowed(okuri_resp);
             let stem_cands = crate::okuri::extract_stem_candidates_borrowed(
                 &raw_cands,
                 &var.okuri_suffix,
@@ -989,23 +993,21 @@ async fn expand_azookey_okuri(
                 midashi = ?midashi_str,
                 query = ?var.query_midashi,
                 suffix = ?var.okuri_suffix,
-                resp = ?String::from_utf8_lossy(&okuri_resp),
+                resp = ?String::from_utf8_lossy(okuri_resp),
                 stems = ?stem_cands,
                 "okuri variation checked"
             );
 
             for stem in stem_cands {
-                if !all_stem_cands.iter().any(|existing| existing == stem) {
-                    all_stem_cands.push(stem.to_string());
-                }
+                crate::encoding::push_unique_str(&mut unique_stems, &mut seen, stem);
             }
         }
     }
 
-    if all_stem_cands.is_empty() {
+    if unique_stems.is_empty() {
         None
     } else {
-        Some(all_stem_cands)
+        Some(unique_stems.into_iter().map(str::to_owned).collect())
     }
 }
 

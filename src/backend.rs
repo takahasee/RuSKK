@@ -9,10 +9,19 @@ use tokio::time::timeout;
 use tracing::{debug, warn};
 
 use crate::encoding::decode_euc_response_to_utf8;
-use crate::protocol::{Request, encode_request, encode_request_for_encoding};
+use crate::protocol::{Request, encode_request_wire};
 
 const MAX_BACKEND_RESPONSE_BYTES: usize = 65536; // 64KB
 const DEFAULT_MAX_POOL_SIZE: usize = 12;
+const INITIAL_SCRATCH_CAPACITY: usize = 1024;
+const MAX_RETAINED_SCRATCH_CAPACITY: usize = 16_384;
+const SHRUNK_SCRATCH_CAPACITY: usize = 2_048;
+
+#[derive(Debug)]
+struct PooledConn {
+    reader: BufReader<TcpStream>,
+    scratch: Vec<u8>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpstreamEncoding {
@@ -30,7 +39,7 @@ pub struct Backend {
     pub addr: SocketAddr,
     pub encoding: UpstreamEncoding,
     pub timeout: Duration,
-    pool: Arc<Mutex<Vec<BufReader<TcpStream>>>>,
+    pool: Arc<Mutex<Vec<PooledConn>>>,
     max_pool_size: usize,
 }
 
@@ -70,11 +79,14 @@ impl Backend {
     }
 
     /// 新規 TCP 接続を確立する
-    async fn connect_fresh(&self) -> Result<BufReader<TcpStream>, BackendError> {
+    async fn connect_fresh(&self) -> Result<PooledConn, BackendError> {
         match TcpStream::connect(self.addr).await {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
-                Ok(BufReader::new(stream))
+                Ok(PooledConn {
+                    reader: BufReader::new(stream),
+                    scratch: Vec::with_capacity(INITIAL_SCRATCH_CAPACITY),
+                })
             }
             Err(source) => Err(BackendError::Connect {
                 backend: self.name.to_string(),
@@ -85,30 +97,34 @@ impl Backend {
 
     /// アイドル状態の接続をプールから取得するか、新規接続を作成する。
     /// 戻り値の bool はプール由来の再利用接続（true）か新規接続（false）かを示す。
-    async fn acquire_conn(&self) -> Result<(BufReader<TcpStream>, bool), BackendError> {
+    async fn acquire_conn(&self) -> Result<(PooledConn, bool), BackendError> {
         {
             let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(stream) = guard.pop() {
-                return Ok((stream, true));
+            if let Some(conn) = guard.pop() {
+                return Ok((conn, true));
             }
         }
-        self.connect_fresh().await.map(|s| (s, false))
+        self.connect_fresh().await.map(|c| (c, false))
     }
 
     /// 正常終了した接続をプールに返却する。
     /// BufReader に未読の余剰データが残っている場合は、次回以降の応答デシンクを防ぐため破棄する。
-    async fn release_conn(&self, stream: BufReader<TcpStream>) {
-        if !stream.buffer().is_empty() {
+    async fn release_conn(&self, mut conn: PooledConn) {
+        if !conn.reader.buffer().is_empty() {
             warn!(
                 backend = %self.name,
-                buffered = stream.buffer().len(),
+                buffered = conn.reader.buffer().len(),
                 "discarding connection with unread trailing bytes"
             );
             return;
         }
+        conn.scratch.clear();
+        if conn.scratch.capacity() > MAX_RETAINED_SCRATCH_CAPACITY {
+            conn.scratch.shrink_to(SHRUNK_SCRATCH_CAPACITY);
+        }
         let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() < self.max_pool_size {
-            guard.push(stream);
+            guard.push(conn);
         }
     }
 
@@ -127,13 +143,27 @@ impl Backend {
         request: &Request<'_>,
         timeout_duration: Duration,
     ) -> Result<Vec<u8>, BackendError> {
-        // EUC-JP リクエストを必要とするバックエンドは見出し語を EUC-JP にエンコード
-        let wire = match self.encoding {
-            UpstreamEncoding::EucJp | UpstreamEncoding::EucJpRequestUtf8Response => {
-                encode_request_for_encoding(request)
-            }
-            UpstreamEncoding::Utf8 => encode_request(request),
-        };
+        self.query_with_visitor(request, timeout_duration, |resp| resp.to_vec())
+            .await
+    }
+
+    /// プール接続のスクラッチバッファを再利用してバックエンドへ照会し、
+    /// UTF-8 化・改行終端済みの応答スライスをクロージャ `visitor` へ渡して任意の戻り値を得る。
+    pub async fn query_with_visitor<R, F>(
+        &self,
+        request: &Request<'_>,
+        timeout_duration: Duration,
+        visitor: F,
+    ) -> Result<R, BackendError>
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        // EUC-JP リクエストを必要とするバックエンドは見出し語を EUC-JP にエンコード（128B 以下はスタック）
+        let is_euc = matches!(
+            self.encoding,
+            UpstreamEncoding::EucJp | UpstreamEncoding::EucJpRequestUtf8Response
+        );
+        let wire = encode_request_wire(request, is_euc);
         debug!(
             backend = %self.name,
             addr = %self.addr,
@@ -144,21 +174,29 @@ impl Backend {
 
         let result = self.query_inner(&wire, timeout_duration).await;
         match result {
-            Ok(raw) => {
-                let response = match self.encoding {
+            Ok(mut conn) => {
+                let (out, response_len) = match self.encoding {
                     UpstreamEncoding::Utf8 | UpstreamEncoding::EucJpRequestUtf8Response => {
-                        ensure_trailing_newline(raw)
+                        if !conn.scratch.ends_with(b"\n") {
+                            conn.scratch.push(b'\n');
+                        }
+                        let len = conn.scratch.len();
+                        (visitor(&conn.scratch), len)
                     }
                     UpstreamEncoding::EucJp => {
-                        ensure_trailing_newline(decode_euc_response_to_utf8(&raw))
+                        let decoded =
+                            ensure_trailing_newline(decode_euc_response_to_utf8(&conn.scratch));
+                        let len = decoded.len();
+                        (visitor(&decoded), len)
                     }
                 };
+                self.release_conn(conn).await;
                 debug!(
                     backend = %self.name,
-                    response_len = response.len(),
+                    response_len,
                     "upstream ok"
                 );
-                Ok(response)
+                Ok(out)
             }
             Err(err) => {
                 warn!(backend = %self.name, error = %err, "upstream error");
@@ -171,22 +209,21 @@ impl Backend {
         &self,
         wire: &[u8],
         timeout_duration: Duration,
-    ) -> Result<Vec<u8>, BackendError> {
+    ) -> Result<PooledConn, BackendError> {
         let res = timeout(timeout_duration, async {
             let mut last_err = None;
             let mut force_fresh = false;
             for attempt in 0..2 {
-                let (mut reader, from_pool) = if force_fresh {
+                let (mut conn, from_pool) = if force_fresh {
                     (self.connect_fresh().await?, false)
                 } else {
                     self.acquire_conn().await?
                 };
 
-                match self.exchange_once(&mut reader, wire, attempt).await {
-                    Ok(buf) => {
-                        // 正常に送受信完了した接続のみプールへ返却
-                        self.release_conn(reader).await;
-                        return Ok(buf);
+                match self.exchange_once(&mut conn, wire, attempt).await {
+                    Ok(()) => {
+                        // 呼び出し元で visitor 評価後に release_conn へ返却する
+                        return Ok(conn);
                     }
                     Err((err, false)) => return Err(err),
                     Err((err, true)) => {
@@ -220,11 +257,11 @@ impl Backend {
 
     async fn exchange_once(
         &self,
-        reader: &mut BufReader<TcpStream>,
+        conn: &mut PooledConn,
         wire: &[u8],
         attempt: usize,
-    ) -> Result<Vec<u8>, (BackendError, bool)> {
-        if let Err(source) = reader.get_mut().write_all(wire).await {
+    ) -> Result<(), (BackendError, bool)> {
+        if let Err(source) = conn.reader.get_mut().write_all(wire).await {
             debug!(backend = %self.name, attempt, error = %source, "write failed on connection, resetting");
             return Err((
                 BackendError::Io {
@@ -235,12 +272,12 @@ impl Backend {
             ));
         }
 
-        let mut buf = Vec::with_capacity(1024);
-        let mut take_reader = reader.take(MAX_BACKEND_RESPONSE_BYTES as u64 + 1);
-        match take_reader.read_until(b'\n', &mut buf).await {
-            Ok(n) if n > 0 && !buf.is_empty() => {
-                if buf.len() > MAX_BACKEND_RESPONSE_BYTES {
-                    warn!(backend = %self.name, len = buf.len(), "backend response exceeds max bytes");
+        conn.scratch.clear();
+        let mut take_reader = (&mut conn.reader).take(MAX_BACKEND_RESPONSE_BYTES as u64 + 1);
+        match take_reader.read_until(b'\n', &mut conn.scratch).await {
+            Ok(n) if n > 0 && !conn.scratch.is_empty() => {
+                if conn.scratch.len() > MAX_BACKEND_RESPONSE_BYTES {
+                    warn!(backend = %self.name, len = conn.scratch.len(), "backend response exceeds max bytes");
                     return Err((
                         BackendError::EmptyResponse {
                             backend: self.name.to_string(),
@@ -248,8 +285,8 @@ impl Backend {
                         false,
                     ));
                 }
-                if !buf.ends_with(b"\n") {
-                    debug!(backend = %self.name, attempt, len = buf.len(), "backend response missing newline (EOF), resetting");
+                if !conn.scratch.ends_with(b"\n") {
+                    debug!(backend = %self.name, attempt, len = conn.scratch.len(), "backend response missing newline (EOF), resetting");
                     return Err((
                         BackendError::EmptyResponse {
                             backend: self.name.to_string(),
@@ -257,7 +294,7 @@ impl Backend {
                         true,
                     ));
                 }
-                Ok(buf)
+                Ok(())
             }
             Ok(_) => {
                 debug!(backend = %self.name, attempt, "empty response on persistent connection, resetting");

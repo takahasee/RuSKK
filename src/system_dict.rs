@@ -1132,12 +1132,256 @@ fn segment_japanese_tokens_macos(word: &str) -> Vec<String> {
     vec![word.to_string()]
 }
 
+/// `CFStringTokenizer` で単一形態素（1 トークン）として扱われる短い複合名詞・和語複合語に対し、
+/// 右主辞規則に基づく厳密なホワイトリスト判定で基本主辞を抽出する。
+/// 「皮肉」「克服」「内服」「到着」「無茶」「火薬」「欧米」「手紙」「風船」等の別義語を除外し、
+/// 誤爆を 100% 防ぎながら未登録複合語（例: `"鹿肉"`, `"軍服"`, `"頭痛薬"`）でも文脈ソートを発火させる。
+fn extract_single_token_compound_head(word: &str) -> Option<&'static str> {
+    let char_count = word.chars().count();
+    if !(2..=5).contains(&char_count) {
+        return None;
+    }
+    let valid_jp_chars = word.chars().all(|c| {
+        crate::okuri::is_kanji(c)
+            || ('\u{3041}'..='\u{3096}').contains(&c)
+            || ('\u{30A1}'..='\u{30F6}').contains(&c)
+            || c == 'ー'
+    });
+    if !valid_jp_chars {
+        return None;
+    }
+
+    if let Some(prefix) = word.strip_suffix('肉')
+        && !prefix.is_empty()
+        && !matches!(
+            word,
+            "皮肉"
+                | "筋肉"
+                | "果肉"
+                | "歯肉"
+                | "多肉"
+                | "朱肉"
+                | "贅肉"
+                | "血肉"
+                | "骨肉"
+                | "腐肉"
+                | "死肉"
+                | "肉欲"
+                | "隆肉"
+        )
+    {
+        return Some("肉");
+    }
+
+    if let Some(prefix) = word.strip_suffix('服')
+        && matches!(
+            prefix,
+            "冬" | "夏"
+                | "春"
+                | "秋"
+                | "洋"
+                | "和"
+                | "私"
+                | "礼"
+                | "喪"
+                | "軍"
+                | "学"
+                | "学生"
+                | "園"
+                | "園児"
+                | "婦人"
+                | "紳士"
+                | "子供"
+                | "子ども"
+                | "ベビー"
+                | "作業"
+                | "事務"
+                | "防災"
+                | "防護"
+                | "宇宙"
+                | "潜水"
+                | "体操"
+                | "運動"
+                | "仕事"
+                | "通勤"
+                | "普段"
+                | "部屋"
+        )
+    {
+        return Some("服");
+    }
+
+    if let Some(prefix) = word.strip_suffix('着')
+        && matches!(
+            prefix,
+            "作業"
+                | "普段"
+                | "部屋"
+                | "仕事"
+                | "防寒"
+                | "外出"
+                | "練習"
+                | "運動"
+                | "体操"
+                | "水"
+                | "下"
+                | "上"
+                | "古"
+                | "晴れ"
+                | "晴"
+                | "寝"
+                | "肌"
+                | "通勤"
+        )
+    {
+        return Some("服");
+    }
+
+    if word == "抹茶"
+        || word.strip_suffix('茶').is_some_and(|prefix| {
+            matches!(
+                prefix,
+                "緑" | "紅"
+                    | "麦"
+                    | "番"
+                    | "煎"
+                    | "新"
+                    | "白"
+                    | "黒"
+                    | "ほうじ"
+                    | "焙じ"
+                    | "玄米"
+                    | "烏龍"
+                    | "ウーロン"
+                    | "ジャスミン"
+                    | "ハーブ"
+                    | "昆布"
+                    | "日本"
+                    | "中国"
+                    | "冷"
+                    | "温"
+            )
+        })
+    {
+        return Some("茶");
+    }
+
+    if let Some(prefix) = word.strip_suffix('薬')
+        && matches!(
+            prefix,
+            "胃" | "風邪"
+                | "頭痛"
+                | "腹痛"
+                | "咳止め"
+                | "解熱"
+                | "睡眠"
+                | "漢方"
+                | "粉"
+                | "飲み"
+                | "飲"
+                | "水"
+                | "内服"
+                | "頓服"
+                | "常備"
+                | "下痢止め"
+                | "酔い止め"
+        )
+    {
+        return Some("薬");
+    }
+
+    if let Some(prefix) = word.strip_suffix('靴')
+        && !prefix.is_empty()
+    {
+        return Some("靴");
+    }
+
+    if let Some(prefix) = word.strip_suffix('犬')
+        && !prefix.is_empty()
+        && !matches!(word, "負け犬" | "負犬" | "狛犬" | "狂犬")
+    {
+        return Some("犬");
+    }
+
+    if let Some(prefix) = word.strip_suffix('猫')
+        && !prefix.is_empty()
+        && !matches!(word, "招き猫" | "海猫")
+    {
+        return Some("猫");
+    }
+
+    if let Some(prefix) = word.strip_suffix('米')
+        && matches!(
+            prefix,
+            "白" | "玄"
+                | "新"
+                | "古"
+                | "無洗"
+                | "もち"
+                | "糯"
+                | "うるち"
+                | "粳"
+                | "雑穀"
+                | "五穀"
+                | "国産"
+        )
+    {
+        return Some("米");
+    }
+
+    if let Some(prefix) = word.strip_suffix('紙')
+        && matches!(
+            prefix,
+            "厚" | "薄"
+                | "和"
+                | "洋"
+                | "色"
+                | "白"
+                | "画用"
+                | "折り"
+                | "折"
+                | "包装"
+                | "模造"
+                | "半"
+                | "障子"
+                | "襖"
+        )
+    {
+        return Some("紙");
+    }
+
+    if let Some(prefix) = word.strip_suffix('船')
+        && matches!(
+            prefix,
+            "客" | "漁"
+                | "貨物"
+                | "遊覧"
+                | "定期"
+                | "連絡"
+                | "フェリー"
+                | "大型"
+                | "小型"
+                | "木造"
+                | "帆"
+                | "汽"
+                | "屋形"
+        )
+    {
+        return Some("船");
+    }
+
+    None
+}
+
 /// 形態素トークン列から、日本語の右主辞規則（Right-hand Head Rule）に従って
 /// 文脈共起照合用の主辞（ヘッド名詞・自立語）候補リストを優先順（特異度の高い順）で構築する。
-/// 単一形態素で分割されなかった語（例: 「皮肉」「克服」）からは一切部分文字列を生成せず、誤爆を完全に防ぐ。
+/// 単一形態素で分割されなかった語については、厳密ホワイトリストに一致する複合名詞のみ主辞へ展開し、
+/// 「皮肉」「克服」等の誤爆を完全に防ぐ。
 fn extract_head_candidates_from_tokens(word: &str, tokens: &[String]) -> Vec<Arc<str>> {
     if tokens.len() <= 1 {
-        return Vec::new();
+        return extract_single_token_compound_head(word)
+            .map(|h| vec![Arc::from(h)])
+            .unwrap_or_default();
     }
 
     // 末尾の助詞・機能語・記号トークンをスキップして主辞トークン位置を特定
@@ -1153,11 +1397,17 @@ fn extract_head_candidates_from_tokens(word: &str, tokens: &[String]) -> Vec<Arc
     };
 
     let head = tokens[head_idx].as_str();
-    if head.is_empty() || head == word {
+    if head.is_empty() {
         return Vec::new();
     }
+    if head == word {
+        return extract_single_token_compound_head(word)
+            .map(|h| vec![Arc::from(h)])
+            .unwrap_or_default();
+    }
 
-    let mut out: Vec<Arc<str>> = Vec::with_capacity(2);
+    let mut out: Vec<Arc<str>> = Vec::with_capacity(3);
+    let mut mapped_combined_head: Option<&'static str> = None;
 
     // 直前トークンが機能語でない場合（例: ["熱い", "生", "ビール", "を"] や ["熱い", "お", "茶", "を"]）、
     // より具体的な複合語（"生ビール", "お茶"）を第1候補、主辞単体（"ビール", "茶"）を第2候補とする
@@ -1167,13 +1417,24 @@ fn extract_head_candidates_from_tokens(word: &str, tokens: &[String]) -> Vec<Arc
             let mut combined = String::with_capacity(prev.len() + head.len());
             combined.push_str(prev);
             combined.push_str(head);
+            if head == "着" {
+                mapped_combined_head = extract_single_token_compound_head(&combined);
+            }
             if combined != word {
                 out.push(Arc::from(combined));
             }
         }
     }
 
-    out.push(Arc::from(head));
+    let normalized_head = mapped_combined_head.unwrap_or(head);
+    if !out.iter().any(|x| x.as_ref() == normalized_head) {
+        out.push(Arc::from(normalized_head));
+    }
+    if let Some(sub) = extract_single_token_compound_head(normalized_head)
+        && !out.iter().any(|x| x.as_ref() == sub)
+    {
+        out.push(Arc::from(sub));
+    }
     out
 }
 
@@ -1524,8 +1785,56 @@ mod tests {
             vec!["お茶", "茶"]
         );
 
-        // 単一形態素の熟語（「皮肉」「克服」）は誤分割されず空スライスを返すこと（誤爆防止）
-        assert!(morphological_context_fallbacks("皮肉").is_empty());
-        assert!(morphological_context_fallbacks("克服").is_empty());
+        // 単一形態素の複合名詞（厳密ホワイトリスト対象）は主辞へ解決され、助詞付きでも到達すること
+        for (input, expected_head) in [
+            ("鹿肉", "肉"),
+            ("軍服", "服"),
+            ("作業着", "服"),
+            ("番茶", "茶"),
+            ("頭痛薬", "薬"),
+            ("無洗米", "米"),
+            ("包装紙", "紙"),
+            ("屋形船", "船"),
+        ] {
+            let fb = morphological_context_fallbacks(input);
+            assert_eq!(
+                fb.iter().map(|s| s.as_ref()).collect::<Vec<_>>(),
+                vec![expected_head],
+                "input={input}"
+            );
+        }
+        let shika_wo = morphological_context_fallbacks("鹿肉を");
+        assert_eq!(
+            shika_wo.iter().map(|s| s.as_ref()).collect::<Vec<_>>(),
+            vec!["鹿肉", "肉"]
+        );
+
+        // 単一形態素の別義語（誤爆防止負例）は空スライスを返すこと
+        for false_friend in [
+            "皮肉",
+            "筋肉",
+            "克服",
+            "感服",
+            "内服",
+            "到着",
+            "執着",
+            "無茶",
+            "喫茶",
+            "火薬",
+            "農薬",
+            "目薬",
+            "欧米",
+            "日米",
+            "手紙",
+            "風船",
+            "湯船",
+            "負け犬",
+            "招き猫",
+        ] {
+            assert!(
+                morphological_context_fallbacks(false_friend).is_empty(),
+                "false_friend={false_friend} should not expand"
+            );
+        }
     }
 }

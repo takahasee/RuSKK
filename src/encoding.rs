@@ -224,32 +224,67 @@ pub fn contains_okuri_bracket_block(response: &[u8]) -> bool {
     false
 }
 
+/// スラッシュ区切りレスポンス（`1/.../\n`）からヒープ確保なしで借用候補（`&'a str`）を順次返すイテレータ。
+pub struct CandidatesBorrowedIter<'a> {
+    body: &'a [u8],
+    slashes: memchr::Memchr<'a>,
+    prev: usize,
+    done: bool,
+}
+
+impl<'a> Iterator for CandidatesBorrowedIter<'a> {
+    type Item = &'a str;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        for slash_idx in self.slashes.by_ref() {
+            let prev = self.prev;
+            self.prev = slash_idx + 1;
+            if slash_idx > prev
+                && let Ok(s) = std::str::from_utf8(&self.body[prev..slash_idx])
+            {
+                return Some(s);
+            }
+        }
+        self.done = true;
+        if self.prev < self.body.len()
+            && let Ok(s) = std::str::from_utf8(&self.body[self.prev..])
+        {
+            return Some(s);
+        }
+        None
+    }
+}
+
+/// レスポンスバイト列からヒープ確保なしで借用スライスの候補を走査するイテレータを返す。
+/// NEON 128-bit SIMD (`memchr_iter`) によりスラッシュ区切りを高速走査する。
+#[inline]
+pub fn iter_candidates_borrowed(response: &[u8]) -> CandidatesBorrowedIter<'_> {
+    if !response.starts_with(b"1") {
+        return CandidatesBorrowedIter {
+            body: &[],
+            slashes: memchr::memchr_iter(b'/', &[]),
+            prev: 0,
+            done: true,
+        };
+    }
+    let body = response[1..].strip_suffix(b"\n").unwrap_or(&response[1..]);
+    CandidatesBorrowedIter {
+        body,
+        slashes: memchr::memchr_iter(b'/', body),
+        prev: 0,
+        done: false,
+    }
+}
+
 /// レスポンスバイト列から借用スライスの候補リスト（ゼロコピー）を抽出
 /// NEON 128-bit SIMD (`memchr_iter`) によりスラッシュ区切りを一括高速走査する。
 #[inline]
 pub fn parse_candidates_borrowed(response: &[u8]) -> Vec<&str> {
-    if !response.starts_with(b"1") {
-        return Vec::new();
-    }
-    let body = response[1..].strip_suffix(b"\n").unwrap_or(&response[1..]);
-    let mut cands = Vec::new();
-    let mut prev = 0;
-    for slash_idx in memchr::memchr_iter(b'/', body) {
-        if slash_idx > prev {
-            let part = &body[prev..slash_idx];
-            if let Ok(s) = std::str::from_utf8(part) {
-                cands.push(s);
-            }
-        }
-        prev = slash_idx + 1;
-    }
-    if prev < body.len() {
-        let part = &body[prev..];
-        if let Ok(s) = std::str::from_utf8(part) {
-            cands.push(s);
-        }
-    }
-    cands
+    iter_candidates_borrowed(response).collect()
 }
 
 /// レスポンスバイト列から候補リストをパースする。
@@ -430,6 +465,17 @@ mod tests {
         assert_eq!(borrowed, vec!["着", "切", "伐"]);
         let formatted = format_candidates_response_str(&borrowed);
         assert_eq!(formatted, resp);
+
+        for case in [
+            "1/着/切/伐/\n".as_bytes(),
+            "1/東京/\n".as_bytes(),
+            b"4\n",
+            "1//愛///相/\n".as_bytes(),
+            "1/末尾なし".as_bytes(),
+        ] {
+            let collected: Vec<&str> = iter_candidates_borrowed(case).collect();
+            assert_eq!(collected, parse_candidates_borrowed(case));
+        }
     }
 
     #[test]

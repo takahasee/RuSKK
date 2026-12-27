@@ -87,7 +87,7 @@ async fn test_yaskkserv2_standalone_seed_ranking() {
     // 2. Setup FrequencyPredictor seed data (mocking ~/.ruskkserv-frequency.json)
     let mut predictor = FrequencyPredictor::new(None);
     predictor.frequencies.insert("きr".to_string(), {
-        let mut m = HashMap::new();
+        let mut m = HashMap::default();
         m.insert("着る".to_string(), 10);
         m
     });

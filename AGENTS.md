@@ -46,7 +46,7 @@
 - 互換性: 読み取り専用の JSON ファイルとして扱われ、RuSKKserv プロセスからは書き込まれません。ユーザーが任意のエディタで編集して再起動することで反映されます。
 - **ホットリロード**: SIGHUP シグナルを受信すると再起動不要で即座に再読み込みされます（`import-user-dict --send-reload` および `init-seed --send-reload` が自動的に SIGHUP を送信）。
 - 組み込みプリセット: `data/default-seed.json`（`ruskkserv init-seed` で既存データを維持したままマージ可能）。
-  - `context_frequencies` は基本 751 キー / 849 ペア（159 ターゲット候補）、送り仮名語幹展開後 783 キー。MIT License との整合を保つため完全手動作成アンカー（スコア `10`）のみを同梱し、GPL 等の外部辞書に由来するデータは同梱しない。着る/切る/伐る/斬る、計る/測る/量る/図る/謀る/諮る、観る/診る/看る/見る、乗る/載る、撮る/採る/捕る/取る、建てる/立てる、建つ/立つ/断つ/絶つ/経つ/裁つ、書く/描く/掻く/欠く、造る/創る/作る、飲む/打つ/撃つ/討つ、買う/飼う、変える/換える/替える/代える、止める/留める/泊める、上げる/挙げる/揚げる、咲く/裂く/割く、指す/刺す/差す/挿す、張る/貼る、閉める/締める/絞める、引く/弾く/挽く、点ける/付ける/着ける/漬ける/就く/着く/突く、聞く/聴く/効く、移す/写す/映す、履く/吐く/掃く、泣く/鳴く、伸ばす/延ばす、確認する/変更する/修正する/削除する/追加する等、日常・ビジネス・法律・医療・料理・IT・農業・教育・音楽・スポーツ・自然など幅広いドメインをカバー。
+  - `context_frequencies` は基本 787 キー / 900 ペア（159 ターゲット候補）、送り仮名語幹展開後 819 キー。MIT License との整合を保つため完全手動作成アンカー（スコア `10`）のみを同梱し、GPL 等の外部辞書に由来するデータは同梱しない。着る/切る/伐る/斬る、計る/測る/量る/図る/謀る/諮る、観る/診る/看る/見る、乗る/載る、撮る/採る/捕る/取る、建てる/立てる、建つ/立つ/断つ/絶つ/経つ/裁つ、書く/描く/掻く/欠く、造る/創る/作る、飲む/打つ/撃つ/討つ、買う/飼う、変える/換える/替える/代える、止める/留める/泊める、上げる/挙げる/揚げる、咲く/裂く/割く、指す/刺す/差す/挿す、張る/貼る、閉める/締める/絞める、引く/弾く/挽く、点ける/付ける/着ける/漬ける/就く/着く/突く、聞く/聴く/効く、移す/写す/映す、履く/吐く/掃く、泣く/鳴く、伸ばす/延ばす、確認する/変更する/修正する/削除する/追加する等、日常・ビジネス・法律・医療・料理・IT・農業・教育・音楽・スポーツ・自然など幅広いドメインをカバー。
 
 ### ⑤ 送りあり見出し（動詞・形容詞・複合語）の活用形復元・語幹抽出と即時ロールバックスイッチ
 - **背景**: SKK の送りあり見出し（例: `かk`、`きr`、`よm`、`ねあg`、`みおk`、`いいだs`、`ひきあt`、`うけいr`、`もうしこm`、`しらb`、`とりあつかw`、`交ぜGk`、`といあわs`、`わりあt`）を azooKey SKKServ に直接照会すると、「化/家/下/科...」といった大量の同音名詞の単漢字が優先され、目的の動詞や複合語が埋没・あるいはヒットしない問題がありました。
@@ -180,6 +180,18 @@
 - **LaunchAgent 権限・非ブロッキング起動と macSKK End-to-End UTF-8 設定 (`launchd/`, `scripts/`)**:
   - 全 LaunchAgent plist に `Umask = 63` (`0077`) を設定。`scripts/wait-and-run-ruskkserv.sh` を `0.2` 秒周期ポーリング化し、`azooKey` GUI 未起動時でも `yaskkserv2` 起動後にブロックせず `ruskkserv` を起動するよう改善。macSKK の `skkserv.requestEncoding = 4` (UTF-8) と `saveToUserDict = false` により End-to-End UTF-8 ゼロコピー通信と文脈ソート保護を確立。
 
+### ⑯ 総点検改善実装（追加高速化・単一形態素複合語・署名・ログローテーション） (v0.3.3)
+- **キャッシュミス時・並列展開時の追加高速化 (`src/frequency.rs`, `src/encoding.rs`, `src/protocol.rs`, `src/backend.rs`, `src/proxy.rs`)**:
+  - `FrequencyPredictor` 本体の `frequencies` / `context_frequencies` を `FxHashMap` 化し、スコア照合・リロードを高速化。
+  - `iter_candidates_borrowed` イテレータを実装し、`(None, midashi)` キャッシュ再利用判定時の `Vec<&str>` 一時確保をゼロ化。
+  - `WireRequest`（`INLINE_WIRE_CAP = 128` バイト以下はスタック配列）および `PooledConn { reader, scratch }` + `query_with_visitor` により、バックエンド送受信・Strict Okuri プローブ・起動時ウォームアップ・`expand_azookey_okuri` ミス応答での小バッファ確保を削減。
+- **単一形態素複合語の右主辞カバー拡充 (`data/default-seed.json`, `src/system_dict.rs`)**:
+  - `data/default-seed.json` に未登録の 2 漢字複合語等 36 キーを追加（基本 787 キー / 900 ペア / 展開後 819 キー）。
+  - `extract_single_token_compound_head` により、`CFStringTokenizer` が 1 トークンとみなす複合名詞や `作業着`（`["作業", "着"]`）を「皮肉」「克服」「内服」「到着」「火薬」「手紙」等の誤爆なく右主辞へ解決。
+- **署名・ログローテーション整備 (`scripts/`, `launchd/`)**:
+  - `scripts/setup-codesign-cert.sh` 追加と `scripts/build-importer-app.sh` の `chmod -R go-w` / Identity 検証 / `codesign --verify --deep --strict` 強化。
+  - `scripts/rotate-logs.sh`（`copytruncate` 方式で `O_APPEND` FD 維持）と `launchd/com.ruskkserv.rotate-logs.plist`（6 時間間隔、`Umask = 63`）を追加。
+
 ---
 
 ## 3. LaunchAgent 運用仕様
@@ -189,9 +201,12 @@
   - `launchd/com.ruskkserv.skkserv.plist`（サービス名: `com.ruskkserv.skkserv`）
   - `launchd/com.ruskkserv.yaskkserv2.plist`（サービス名: `com.ruskkserv.yaskkserv2`）
   - `launchd/com.ruskkserv.import-user-dict.plist`（サービス名: `com.ruskkserv.import-user-dict`）
+  - `launchd/com.ruskkserv.rotate-logs.plist`（サービス名: `com.ruskkserv.rotate-logs`）
 - **管理スクリプト**:
   - `scripts/install-launchd.sh [install|uninstall|status]`
   - `scripts/build-importer-app.sh`: macOS TCC（フルディスクアクセス）を恒久化するため、Bundle ID（`com.ruskkserv.importer`）を持つ `~/Applications/RuSKKservImporter.app` を生成・署名。
+  - `scripts/setup-codesign-cert.sh [--check | create [CERT_NAME]]`: 任意の自己署名コード署名証明書作成・確認ヘルパー。
+  - `scripts/rotate-logs.sh`: `~/Library/Logs/ruskkserv/*.log` を `copytruncate` 方式でローテーション。
 - **起動スクリプト**:
   - `scripts/wait-and-run-ruskkserv.sh`: azooKey (:1180) と yaskkserv2 (:1179) の起動待機後に `ruskkserv` を起動。
 - **ログ**:
@@ -204,7 +219,7 @@
 
 ```sh
 cargo build --release  # ./target/release/ruskkserv
-cargo test             # ユニットテスト & 結合テスト（全 103 件合格）
+cargo test             # ユニットテスト & 結合テスト（全 104 件合格）
 cargo clippy           # 警告 0 件確認済み
 ./scripts/install-launchd.sh status  # 稼働状況確認
 ```
