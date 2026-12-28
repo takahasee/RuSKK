@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+umask 022
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CONFIG="${ROOT}/launchd/config.env"

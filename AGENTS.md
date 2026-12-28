@@ -192,16 +192,18 @@
   - `scripts/setup-codesign-cert.sh` 追加と `scripts/build-importer-app.sh` の `chmod -R go-w` / Identity 検証 / `codesign --verify --deep --strict` 強化。
   - `scripts/rotate-logs.sh`（`copytruncate` 方式で `O_APPEND` FD 維持）と `launchd/com.ruskkserv.rotate-logs.plist`（6 時間間隔、`Umask = 63`）を追加。
 
-### ⑰ 総点検パート2（追加ゼロアロケーション化・形状判定修正・DoS/CWE防御） (v0.3.4)
+### ⑰ 総点検パート2・パート3（追加ゼロアロケーション化・形状判定修正・DoS/CWE/TOCTOU防御） (v0.3.4 / v0.3.5)
 - **定常ホットパス・EUCデコード・FFI 分割の追加高速化 (`src/cache.rs`, `src/encoding.rs`, `src/backend.rs`, `src/proxy.rs`, `src/system_dict.rs`, `src/frequency.rs`, `src/main.rs`)**:
-  - `LruCore::upsert_with` による重複ハッシュ検索排除と、`CompactLookupKey`（単一 `Box<str>` バッファ）によるキャッシュキー単一確保化。
-  - `PooledConn.decode_scratch` + `decode_euc_response_to_utf8_scratch` および `RawResponse` により、EUC-JP バックエンド応答デコード・`4\n` ミス応答・未キャッシュ応答時の不要な `Vec<u8>` / `Arc<[u8]>` 確保をゼロ化。
-  - `SharedContextState` に `predictor.generation` 連動の正規化文脈解決メモ（`CachedResolvedContext`）を導入し、同一確定文脈継続中の形態素解析ロック・ハッシュ照合・`Arc` 確保をスキップ。あわせて `Request::Host` 応答の事前構築、初回起動・リロード時の `load_with_default_presets` 単一パス化、CLI サブコマンド（`import-user-dict` / `init-seed`）での不要な補完インデックス構築 FFI 省略、`BufWriter` ストリーム保存、`rebuild_completion_index` / `complete_and_rank_midashi` の不要アロケーション削除を実施。
+  - `LruCore::upsert_with` による重複ハッシュ検索排除と、全単射スタックエンコーダ `with_encoded_lookup_key` による `dyn` 動的ディスパッチ廃止＆単一 `Arc<str>` キャッシュキー化。
+  - `PooledConn.decode_scratch` + `decode_euc_response_to_utf8_scratch`、`is_genuine_utf8` の NEON 1 パスバイト範囲判定、`clean_candidate` の `memchr` 化、および `RawResponse::Shared(Arc<[u8]>)` 直接構築により、EUC-JP 応答デコード・`4\n` ミス応答・パススルー時の二重確保を排除。
+  - `rank_candidates_borrowed_cow` により、候補スコアが既に広義単調減少（順序不変）である場合はソートとレスポンス文字列再フォーマット自体をスキップして元バッファをゼロコピー返却。あわせて `YaskkFirstLookupResult` によるフォールバック二重フォーマット排除、`expand_azookey_okuri` 単一バリエーション直接照会・インデックス直接配置を実装。
+  - `SharedContextState` に `predictor.generation` 連動の正規化文脈解決メモ（`CachedResolvedContext`）を導入し、同一確定文脈継続中の形態素解析ロック・ハッシュ照合・`Arc` 確保をスキップ（非日本語文字列の形態素 FFI も事前遮断）。`Request::Host` 応答の事前構築、起動時 `load_with_default_presets` 単一パス化、CLI サブコマンドでの補完インデックス構築 FFI 省略、`BufWriter` ストリーム保存も実施。
   - `segment_and_extract_heads_macos` で UTF-16 → UTF-8 オフセット表をスタック構築し、トークンごとの `CFStringGetBytes` FFI と `Vec<String>` 確保を完全排除（解析後のシングルトントークナイザ空文字列リセットも追加）。
   - 送りなし形状ボーナスを 1 パス判定 `has_clean_okuri_nashi_shape` に統合し、漢字を含まないカナ交ぜ書き断片（`したヤ` 等）にもボーナスが付いていた不具合を修正。
-- **メモリ枯渇・並列増幅 DoS および運用スクリプトのセキュリティ強化 (`src/`, `scripts/`)**:
-  - `MAX_MIDASHI_BYTES` (`512`B) による超長大見出し語の並列増幅遮断、`LookupCache` のエントリ上限（キー `256`B / 応答 `16`KiB）、システム辞書 FFI の単語長上限（`256`B）、`read_file_with_limit` での非通常ファイル（FIFO/デバイス/ディレクトリ）拒否を導入。
-  - `install-launchd.sh`（`umask 077`、設定値バリデーション・改行拒否、シンボリックリンク拒否、`plutil -lint` 検証後のアトミック配置）、`build-importer-app.sh`（シンボリックリンク拒否、`Contents` クリーン再構築、`grep --`）、`setup-codesign-cert.sh`（`ps` へのパスフレーズ露出防止 CWE-214 対策、`openssl` メタ文字拒否）、`wait-and-run-ruskkserv.sh`（`/usr/bin/nc -w 1 -z`）、`rotate-logs.sh`（`/usr/bin/stat -f '%z'` 化）を強化。
+- **メモリ枯渇・並列増幅 DoS・TOCTOU および運用スクリプトのセキュリティ強化 (`src/`, `scripts/`)**:
+  - `MAX_MIDASHI_BYTES` (`512`B) による超長大見出し語の並列増幅遮断、`LookupCache` のエントリ上限（キー `256`B / 応答 `16`KiB）、システム辞書 FFI の単語長上限（`256`B）、バックエンド応答の NUL バイト混入拒否・CRLF 正規化を導入。
+  - `read_seed_file_nofollow_if_exists` / `save()` で seed ファイルのシンボリックリンク（dangling symlink 含む）追従・上書きを拒否し、`(dev, ino)` 同一実体検証で TOCTOU・TCC 悪用を遮断。
+  - `install-launchd.sh`（`umask 077`、設定値バリデーション・改行拒否、シンボリックリンク拒否、`mktemp` + `plutil -lint` 検証後のアトミック配置、旧 `ruskkserv` 終了待機による `Address already in use` 防止）、`build-importer-app.sh`（`umask 022`、シンボリックリンク拒否、`Contents` クリーン再構築、`grep --`）、`setup-codesign-cert.sh`（`ps` へのパスフレーズ露出防止 CWE-214 対策、`openssl` メタ文字拒否）、`wait-and-run-ruskkserv.sh`（`/usr/bin/nc -w 1 -z`）、`rotate-logs.sh`（`/usr/bin/stat -f '%z'` 化）を強化。
 
 ---
 
@@ -230,7 +232,7 @@
 
 ```sh
 cargo build --release  # ./target/release/ruskkserv
-cargo test             # ユニットテスト & 結合テスト（全 105 件合格）
+cargo test             # ユニットテスト & 結合テスト（全 108 件合格）
 cargo clippy           # 警告 0 件確認済み
 ./scripts/install-launchd.sh status  # 稼働状況確認
 ```

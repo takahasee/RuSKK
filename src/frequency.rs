@@ -74,9 +74,8 @@ impl FrequencyPredictor {
     pub fn load_with_default_presets(storage_path: Option<PathBuf>) -> anyhow::Result<(Self, bool)> {
         let mut predictor = Self::new_unloaded(storage_path.clone());
         if let Some(ref path) = storage_path
-            && path.exists()
+            && let Some(bytes) = read_seed_file_nofollow_if_exists(path, MAX_DICT_FILE_BYTES)?
         {
-            let bytes = read_file_with_limit(path, MAX_DICT_FILE_BYTES)?;
             let data = String::from_utf8(bytes)?;
             let loaded: FrequencyPredictor = serde_json::from_str(&data)?;
             predictor.frequencies = loaded.frequencies;
@@ -111,10 +110,9 @@ impl FrequencyPredictor {
 
     pub fn load<P: AsRef<Path>>(&mut self, path: P) -> anyhow::Result<()> {
         let path = path.as_ref();
-        if !path.exists() {
+        let Some(bytes) = read_seed_file_nofollow_if_exists(path, MAX_DICT_FILE_BYTES)? else {
             return Ok(());
-        }
-        let bytes = read_file_with_limit(path, MAX_DICT_FILE_BYTES)?;
+        };
         let data = String::from_utf8(bytes)?;
         let loaded: FrequencyPredictor = serde_json::from_str(&data)?;
         self.frequencies = loaded.frequencies;
@@ -125,12 +123,11 @@ impl FrequencyPredictor {
 
     /// 永続化ファイルが存在し非空の場合、エイリアス展開前の生データを再読み込みする。
     /// ファイル保存時（init-seed / import-user-dict）にランタイム用のエイリアスが書き出されるのを防ぐ。
-    /// ファイルが存在するのに構文エラーがある場合は、誤上書きを防ぐためエラーを返す。
+    /// ファイルが存在するのに構文エラーまたはシンボリックリンクがある場合は、誤上書き・TCC 悪用を防ぐためエラーを返す。
     fn reload_raw_if_exists(&mut self) -> anyhow::Result<()> {
         if let Some(ref path) = self.storage_path
-            && path.exists()
+            && let Some(bytes) = read_seed_file_nofollow_if_exists(path, MAX_DICT_FILE_BYTES)?
         {
-            let bytes = read_file_with_limit(path, MAX_DICT_FILE_BYTES)?;
             let data = String::from_utf8(bytes)?;
             if !data.trim().is_empty() {
                 let loaded: FrequencyPredictor = serde_json::from_str(&data)?;
@@ -145,10 +142,23 @@ impl FrequencyPredictor {
         static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
         if let Some(ref path) = self.storage_path {
-            if let Ok(meta) = fs::metadata(path)
-                && meta.is_dir()
-            {
-                anyhow::bail!("target seed path is a directory: {}", path.display());
+            match fs::symlink_metadata(path) {
+                Ok(sym_meta) => {
+                    if sym_meta.file_type().is_symlink() {
+                        anyhow::bail!(
+                            "refusing to overwrite symlink seed path: {}",
+                            path.display()
+                        );
+                    }
+                    if !sym_meta.file_type().is_file() {
+                        anyhow::bail!(
+                            "target seed path is not a regular file: {}",
+                            path.display()
+                        );
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
             }
             let parent = match path.parent() {
                 Some(p) if !p.as_os_str().is_empty() => p,
@@ -299,8 +309,14 @@ impl FrequencyPredictor {
                 continue;
             }
 
-            let is_first_in_file = seen_midashi.insert(midashi.to_string());
-            let entry = self.frequencies.entry(midashi.to_string()).or_default();
+            let is_first_in_file = !seen_midashi.contains(midashi);
+            if is_first_in_file {
+                seen_midashi.insert(midashi.to_string());
+            }
+            let entry = match self.frequencies.get_mut(midashi) {
+                Some(m) => m,
+                None => self.frequencies.entry(midashi.to_string()).or_default(),
+            };
             if is_first_in_file {
                 // 現存する見出し語は過去の max による同点潰れ・順位固定を防ぎ、最新の候補順で再構築する。
                 entry.clear();
@@ -309,9 +325,9 @@ impl FrequencyPredictor {
             // 順番に応じてスコアを付与 (先頭ほど高い)
             // 候補がN個の場合、1番目=N点, 2番目=N-1点, ..., N番目=1点
             let total_cands = candidates.len() as u64;
-            for (idx, cand_text) in candidates.iter().enumerate() {
+            for (idx, cand_text) in candidates.into_iter().enumerate() {
                 let score = total_cands.saturating_sub(idx as u64);
-                let current = entry.entry(cand_text.clone()).or_insert(0);
+                let current = entry.entry(cand_text).or_insert(0);
                 *current = (*current).max(score);
             }
         }
@@ -555,8 +571,32 @@ impl FrequencyPredictor {
         annotation_priority: bool,
         ffi_deadline: Option<std::time::Instant>,
     ) -> (Vec<&'a str>, Vec<&'a str>, bool) {
+        let (reordered_opt, skipped_cold, context_matched) = self.rank_candidates_borrowed_cow(
+            context,
+            midashi,
+            candidates,
+            annotation_priority,
+            ffi_deadline,
+        );
+        (
+            reordered_opt.unwrap_or_else(|| candidates.to_vec()),
+            skipped_cold,
+            context_matched,
+        )
+    }
+
+    /// 候補順が変化した場合のみ `Some(ranked_vec)` を返し、元の順序が既に最適（広義単調減少・全同点・対象外）
+    /// である場合は `None` を返してソートおよび `Vec` 再確保を完全にスキップする内部高速版。
+    pub(crate) fn rank_candidates_borrowed_cow<'a, S: AsRef<str>>(
+        &self,
+        context: &[S],
+        midashi: &str,
+        candidates: &[&'a str],
+        annotation_priority: bool,
+        ffi_deadline: Option<std::time::Instant>,
+    ) -> (Option<Vec<&'a str>>, Vec<&'a str>, bool) {
         if candidates.len() <= 1 {
-            return (candidates.to_vec(), Vec::new(), false);
+            return (None, Vec::new(), false);
         }
 
         let freq_map = self.get_freq_map(midashi);
@@ -586,7 +626,7 @@ impl FrequencyPredictor {
         );
         let effective_annotation_priority = annotation_priority && !is_affix;
         if !has_freq && !has_context && !effective_annotation_priority {
-            return (candidates.to_vec(), Vec::new(), false);
+            return (None, Vec::new(), false);
         }
 
         const ANNOTATION_BONUS: u64 = 100;
@@ -606,6 +646,8 @@ impl FrequencyPredictor {
         let mut indexed_cands: Vec<(usize, &'a str, (u64, u64, u64))> =
             Vec::with_capacity(candidates.len());
         let mut context_matched = false;
+        let mut prev_score = (u64::MAX, u64::MAX, u64::MAX);
+        let mut needs_sort = false;
 
         for (idx, &cand) in candidates.iter().enumerate() {
             let clean = clean_candidate(cand);
@@ -649,20 +691,23 @@ impl FrequencyPredictor {
                 0
             };
 
-            indexed_cands.push((idx, cand, (context_score, global_count, annotation_score)));
+            let score = (context_score, global_count, annotation_score);
+            if score > prev_score {
+                needs_sort = true;
+            }
+            prev_score = score;
+            indexed_cands.push((idx, cand, score));
         }
 
-        if indexed_cands
-            .iter()
-            .all(|(_, _, score)| *score == (0, 0, 0))
-        {
-            return (candidates.to_vec(), skipped_cold, false);
+        // 全候補が既にスコア降順（広義単調減少・全同点を含む）であればソートおよび再確保を完全スキップ
+        if !needs_sort {
+            return (None, skipped_cold, context_matched);
         }
 
         indexed_cands.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
 
         (
-            indexed_cands.into_iter().map(|(_, cand, _)| cand).collect(),
+            Some(indexed_cands.into_iter().map(|(_, cand, _)| cand).collect()),
             skipped_cold,
             context_matched,
         )
@@ -1080,10 +1125,49 @@ const MAX_DICT_FILE_BYTES: u64 = 128 * 1024 * 1024;
 
 /// サイズ上限付きで通常ファイルをバイト列として読み込む（巨大ファイルによる OOM および FIFO/デバイス読込ハング防止）。
 fn read_file_with_limit(path: &Path, max_bytes: u64) -> anyhow::Result<Vec<u8>> {
-    use std::io::Read;
-
     let file = fs::File::open(path)?;
     let meta = file.metadata()?;
+    read_opened_regular_file(file, &meta, path, max_bytes)
+}
+
+/// シンボリックリンク追従を拒否（CWE-59 / TCC 境界悪用防止）し、オープン前後の `(dev, ino)` 同一実体検証により
+/// TOCTOU 競合も遮断して seed ファイルを読み込む。ファイルが存在しない場合のみ `Ok(None)` を返す。
+fn read_seed_file_nofollow_if_exists(path: &Path, max_bytes: u64) -> anyhow::Result<Option<Vec<u8>>> {
+    let sym_meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if sym_meta.file_type().is_symlink() {
+        anyhow::bail!("refusing to follow symlink seed file: {}", path.display());
+    }
+    if !sym_meta.file_type().is_file() {
+        anyhow::bail!("not a regular file: {}", path.display());
+    }
+
+    let file = fs::File::open(path)?;
+    let open_meta = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if sym_meta.dev() != open_meta.dev() || sym_meta.ino() != open_meta.ino() {
+            anyhow::bail!(
+                "seed file changed concurrently during open (TOCTOU detected): {}",
+                path.display()
+            );
+        }
+    }
+    read_opened_regular_file(file, &open_meta, path, max_bytes).map(Some)
+}
+
+fn read_opened_regular_file(
+    file: fs::File,
+    meta: &fs::Metadata,
+    path: &Path,
+    max_bytes: u64,
+) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read;
+
     if !meta.file_type().is_file() {
         anyhow::bail!("not a regular file: {}", path.display());
     }
@@ -1216,9 +1300,11 @@ fn expand_inner_aliases(inner: &mut FxHashMap<String, u64>) {
 }
 
 /// 候補文字列から注釈（`;` 以降）を除去した本体文字列を返す。
+/// NEON SIMD (`memchr`) により `;` を高速検索する。
+#[inline]
 pub fn clean_candidate(cand: &str) -> &str {
-    match cand.split_once(';') {
-        Some((word, _)) => word.trim(),
+    match memchr::memchr(b';', cand.as_bytes()) {
+        Some(idx) => cand[..idx].trim(),
         None => cand.trim(),
     }
 }
@@ -2363,5 +2449,83 @@ mod tests {
             )
             .expect("should rank completion via morphological context");
         assert_eq!(comp[0], "しょうじょう");
+    }
+
+    #[test]
+    fn test_rank_candidates_borrowed_cow_skips_sort_when_already_ordered() {
+        let mut predictor = FrequencyPredictor::new(None);
+        predictor.frequencies.insert("あい".to_string(), {
+            let mut m = FxHashMap::default();
+            m.insert("愛".to_string(), 5);
+            m.insert("相".to_string(), 2);
+            m
+        });
+        predictor.context_frequencies.insert("肉".to_string(), {
+            let mut m = FxHashMap::default();
+            m.insert("切".to_string(), 10);
+            m
+        });
+        predictor.expand_aliases();
+
+        // 既にスコア広義単調減少（5 >= 2 >= 0）に並んでいる場合は None（ソート・再確保なし）を返すこと
+        let (unchanged, _, matched) = predictor.rank_candidates_borrowed_cow(
+            &[] as &[&str],
+            "あい",
+            &["愛", "相", "藍"],
+            false,
+            None,
+        );
+        assert!(unchanged.is_none());
+        assert!(!matched);
+
+        // 文脈一致かつ既に第1候補にある場合も None を返しつつ context_matched = true を維持すること
+        let (unchanged_ctx, _, matched_ctx) = predictor.rank_candidates_borrowed_cow(
+            &["肉"],
+            "きr",
+            &["切", "着", "伐"],
+            false,
+            None,
+        );
+        assert!(unchanged_ctx.is_none());
+        assert!(matched_ctx);
+
+        // 順序逆転がある場合は Some(整列済みVec) を返すこと
+        let (reordered, _, matched_rev) = predictor.rank_candidates_borrowed_cow(
+            &["肉"],
+            "きr",
+            &["着", "切", "伐"],
+            false,
+            None,
+        );
+        assert_eq!(reordered.as_deref(), Some(&["切", "着", "伐"][..]));
+        assert!(matched_rev);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_seed_file_rejects_symlinks_and_dangling_symlinks() {
+        use std::os::unix::fs::symlink;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let real_target = dir.path().join("target.json");
+        fs::write(&real_target, b"{\"frequencies\":{},\"context_frequencies\":{}}").unwrap();
+
+        let sym_seed = dir.path().join("sym-seed.json");
+        symlink(&real_target, &sym_seed).unwrap();
+
+        // シンボリックリンクの読込・上書き保存は両方とも拒否されること
+        let mut p = FrequencyPredictor::new_unloaded(Some(sym_seed.clone()));
+        assert!(p.load(&sym_seed).is_err());
+        assert!(FrequencyPredictor::load_with_default_presets(Some(sym_seed.clone())).is_err());
+        assert!(p.save().is_err());
+        assert!(p.init_seed(true).is_err());
+
+        // リンク先が存在しない壊れたシンボリックリンク（dangling symlink）でも誤って上書きせず拒否されること
+        let dangling_seed = dir.path().join("dangling-seed.json");
+        symlink(dir.path().join("nonexistent.json"), &dangling_seed).unwrap();
+        let mut p_dangling = FrequencyPredictor::new_unloaded(Some(dangling_seed.clone()));
+        assert!(p_dangling.init_seed(false).is_err());
+        assert!(p_dangling.save().is_err());
     }
 }

@@ -240,117 +240,58 @@ impl LookupKey {
     }
 }
 
-const NO_CTX_LEN: u32 = u32::MAX;
-
-/// キャッシュ内部格納用のコンパクト単一バッファキー。
-/// `(Option<String>, String)` の個別ヒープ確保を 1 本の連続 `Box<str>` に統合し、
-/// キャッシュミス挿入時のアロケーション回数削減と CPU キャッシュ局所性を両立する。
-#[derive(Debug, Clone)]
-struct CompactLookupKey {
-    buf: Box<str>,
-    ctx_len: u32,
-}
-
-impl CompactLookupKey {
-    #[inline]
-    fn new(context: Option<&str>, midashi: &str) -> Self {
-        match context {
-            None => Self {
-                buf: midashi.into(),
-                ctx_len: NO_CTX_LEN,
-            },
-            Some(ctx) => {
-                let mut combined = String::with_capacity(ctx.len() + midashi.len());
-                combined.push_str(ctx);
-                combined.push_str(midashi);
-                Self {
-                    buf: combined.into_boxed_str(),
-                    ctx_len: ctx.len() as u32,
-                }
+/// `(context, midashi)` ペア（合計 `MAX_CACHEABLE_KEY_BYTES = 256` 以下）を、
+/// ヒープ確保ゼロかつ動的ディスパッチ（`dyn` vtable）ゼロで一意な `&str` キーへエンコードしてクロージャへ渡す。
+///
+/// エンコード仕様（全単射・衝突ゼロ・100% 有効な UTF-8）:
+/// - `context == None` かつ `midashi` 先頭バイトが `0x00`/`0x01` でない通常ケース:
+///   スタックコピーすら一切行わず `midashi` スライスをそのまま渡す。
+/// - `context == None` かつ `midashi` が `0x00` または `0x01` で始まる特殊ケース:
+///   `[0x01]` + `midashi` をスタックバッファに構築して渡す。
+/// - `context == Some(ctx)` (`ctx.len() <= 256`):
+///   `[0x00, ((ctx.len() >> 6) as u8) + 1, ((ctx.len() & 0x3F) as u8) + 1]` + `ctx` + `midashi`
+///   （先頭 3 バイトはすべて `0x00..=0x40` の 1 バイト ASCII UTF-8 であり、`ctx` のバイト長を一意復元可能）。
+#[inline]
+fn with_encoded_lookup_key<R>(
+    context: Option<&str>,
+    midashi: &str,
+    f: impl FnOnce(&str) -> R,
+) -> R {
+    match context {
+        None => {
+            if !matches!(midashi.as_bytes().first(), Some(0x00 | 0x01)) {
+                return f(midashi);
             }
+            let mut buf = [0u8; LookupCache::MAX_CACHEABLE_KEY_BYTES + 4];
+            buf[0] = 0x01;
+            let m_bytes = midashi.as_bytes();
+            buf[1..1 + m_bytes.len()].copy_from_slice(m_bytes);
+            let s = std::str::from_utf8(&buf[..1 + m_bytes.len()])
+                .expect("0x01 prefix + valid UTF-8 str is always valid UTF-8");
+            f(s)
         }
-    }
-
-    #[inline]
-    fn as_pair(&self) -> (Option<&str>, &str) {
-        if self.ctx_len == NO_CTX_LEN {
-            (None, &self.buf)
-        } else {
-            let split = self.ctx_len as usize;
-            (Some(&self.buf[..split]), &self.buf[split..])
+        Some(ctx) => {
+            let mut buf = [0u8; LookupCache::MAX_CACHEABLE_KEY_BYTES + 4];
+            let c_bytes = ctx.as_bytes();
+            let m_bytes = midashi.as_bytes();
+            let c_len = c_bytes.len();
+            buf[0] = 0x00;
+            buf[1] = ((c_len >> 6) as u8) + 1;
+            buf[2] = ((c_len & 0x3F) as u8) + 1;
+            buf[3..3 + c_len].copy_from_slice(c_bytes);
+            let total = 3 + c_len + m_bytes.len();
+            buf[3 + c_len..total].copy_from_slice(m_bytes);
+            let s = std::str::from_utf8(&buf[..total])
+                .expect("ASCII header + valid UTF-8 strs is always valid UTF-8");
+            f(s)
         }
-    }
-}
-
-impl PartialEq for CompactLookupKey {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.as_pair() == other.as_pair()
-    }
-}
-
-impl Eq for CompactLookupKey {}
-
-impl Hash for CompactLookupKey {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_pair().hash(state);
-    }
-}
-
-/// キャッシュ検索時に `String` をヒープ確保せず `(Option<&str>, &str)` で照合するためのトレイト
-trait LookupKeyRef {
-    fn key_pair(&self) -> (Option<&str>, &str);
-}
-
-impl LookupKeyRef for LookupKey {
-    #[inline]
-    fn key_pair(&self) -> (Option<&str>, &str) {
-        (self.context.as_deref(), self.midashi.as_str())
-    }
-}
-
-impl LookupKeyRef for CompactLookupKey {
-    #[inline]
-    fn key_pair(&self) -> (Option<&str>, &str) {
-        self.as_pair()
-    }
-}
-
-impl LookupKeyRef for (Option<&str>, &str) {
-    #[inline]
-    fn key_pair(&self) -> (Option<&str>, &str) {
-        (self.0, self.1)
-    }
-}
-
-impl PartialEq for dyn LookupKeyRef + '_ {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.key_pair() == other.key_pair()
-    }
-}
-
-impl Eq for dyn LookupKeyRef + '_ {}
-
-impl Hash for dyn LookupKeyRef + '_ {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.key_pair().hash(state);
     }
 }
 
 impl Hash for LookupKey {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.key_pair().hash(state);
-    }
-}
-
-impl<'a> Borrow<dyn LookupKeyRef + 'a> for Arc<CompactLookupKey> {
-    #[inline]
-    fn borrow(&self) -> &(dyn LookupKeyRef + 'a) {
-        self.as_ref()
+        (self.context.as_deref(), self.midashi.as_str()).hash(state);
     }
 }
 
@@ -361,8 +302,8 @@ impl<'a> Borrow<dyn LookupKeyRef + 'a> for Arc<CompactLookupKey> {
 ///
 /// `clear()` 呼び出し（SIGHUP リロード時）ですべて一括消去され、辞書更新と完全同期する。
 pub struct LookupCache {
-    lookup: Mutex<LruCore<Arc<CompactLookupKey>, CachedLookup>>,
-    completion: Mutex<LruCore<Arc<CompactLookupKey>, Arc<[u8]>>>,
+    lookup: Mutex<LruCore<Arc<str>, CachedLookup>>,
+    completion: Mutex<LruCore<Arc<str>, Arc<[u8]>>>,
     okuri_probe: Mutex<LruCore<Arc<str>, Option<Arc<CachedOkuriProbe>>>>,
 }
 
@@ -392,15 +333,16 @@ impl LookupCache {
             && response_len <= Self::MAX_CACHEABLE_RESPONSE_BYTES
     }
 
-    /// 借用スライスのみで変換キャッシュエントリを取得し、LRU 順序を最新へ昇格する（ゼロアロケーション）
+    /// 借用スライスのみで変換キャッシュエントリを取得し、LRU 順序を最新へ昇格する（ゼロアロケーション・静的ディスパッチ）
     pub fn get_by_ref(&self, context: Option<&str>, midashi: &str) -> Option<CachedLookup> {
         let key_bytes = context.map_or(0, str::len).saturating_add(midashi.len());
         if key_bytes > Self::MAX_CACHEABLE_KEY_BYTES {
             return None;
         }
-        let mut guard = self.lookup.lock().unwrap_or_else(|e| e.into_inner());
-        let key_ref: &(dyn LookupKeyRef + '_) = &(context, midashi);
-        guard.get_borrowed(key_ref).cloned()
+        with_encoded_lookup_key(context, midashi, |encoded| {
+            let mut guard = self.lookup.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get_borrowed(encoded).cloned()
+        })
     }
 
     /// キャッシュからエントリを取得する
@@ -413,15 +355,14 @@ impl LookupCache {
         self.insert_by_ref(key.context.as_deref(), &key.midashi, value);
     }
 
-    /// 借用キーで変換キャッシュにエントリを挿入する（既存キー上書き時はヒープ確保ゼロ）
+    /// 借用キーで変換キャッシュにエントリを挿入する（既存キー上書き時はヒープ確保ゼロ、新規挿入時も単一 `Arc<str>` 確保のみ）
     pub fn insert_by_ref(&self, context: Option<&str>, midashi: &str, value: CachedLookup) {
         if !Self::is_cacheable(context, midashi, value.response.len()) {
             return;
         }
-        let mut guard = self.lookup.lock().unwrap_or_else(|e| e.into_inner());
-        let key_ref: &(dyn LookupKeyRef + '_) = &(context, midashi);
-        guard.upsert_with(key_ref, value, || {
-            Arc::new(CompactLookupKey::new(context, midashi))
+        with_encoded_lookup_key(context, midashi, |encoded| {
+            let mut guard = self.lookup.lock().unwrap_or_else(|e| e.into_inner());
+            guard.upsert_with(encoded, value, || Arc::from(encoded));
         });
     }
 
@@ -435,9 +376,10 @@ impl LookupCache {
         if key_bytes > Self::MAX_CACHEABLE_KEY_BYTES {
             return None;
         }
-        let mut guard = self.completion.lock().unwrap_or_else(|e| e.into_inner());
-        let key_ref: &(dyn LookupKeyRef + '_) = &(context, prefix);
-        guard.get_borrowed(key_ref).cloned()
+        with_encoded_lookup_key(context, prefix, |encoded| {
+            let mut guard = self.completion.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get_borrowed(encoded).cloned()
+        })
     }
 
     /// 借用キーで補完（opcode 4）キャッシュへ挿入する
@@ -450,10 +392,9 @@ impl LookupCache {
         if !Self::is_cacheable(context, prefix, response.len()) {
             return;
         }
-        let mut guard = self.completion.lock().unwrap_or_else(|e| e.into_inner());
-        let key_ref: &(dyn LookupKeyRef + '_) = &(context, prefix);
-        guard.upsert_with(key_ref, response, || {
-            Arc::new(CompactLookupKey::new(context, prefix))
+        with_encoded_lookup_key(context, prefix, |encoded| {
+            let mut guard = self.completion.lock().unwrap_or_else(|e| e.into_inner());
+            guard.upsert_with(encoded, response, || Arc::from(encoded));
         });
     }
 
@@ -491,7 +432,10 @@ impl LookupCache {
 
     /// 現在の変換キャッシュエントリ数を取得する
     pub fn len(&self) -> usize {
-        self.lookup.lock().map(|g| g.len()).unwrap_or(0)
+        self.lookup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -629,5 +573,34 @@ mod tests {
             },
         );
         assert!(ref_cache.get_by_ref(None, "きょだい").is_none());
+
+        // 静的ディスパッチキーエンコード（None vs Some("")、制御バイト境界）の非衝突検証
+        let edge_cache = LookupCache::new(16);
+        let cases: &[(Option<&str>, &str, &[u8])] = &[
+            (None, "abc", b"1/A/\n"),
+            (Some(""), "abc", b"1/B/\n"),
+            (Some("a"), "bc", b"1/C/\n"),
+            (Some("ab"), "c", b"1/D/\n"),
+            (None, "\x00abc", b"1/E/\n"),
+            (None, "\x01abc", b"1/F/\n"),
+            (Some("\x00"), "abc", b"1/G/\n"),
+        ];
+        for &(ctx, m, resp) in cases {
+            edge_cache.insert_by_ref(
+                ctx,
+                m,
+                CachedLookup {
+                    response: Arc::from(resp),
+                    top_candidate: None,
+                },
+            );
+        }
+        assert_eq!(edge_cache.len(), cases.len());
+        for &(ctx, m, resp) in cases {
+            assert_eq!(
+                edge_cache.get_by_ref(ctx, m).unwrap().response.as_ref(),
+                resp
+            );
+        }
     }
 }

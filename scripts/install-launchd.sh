@@ -263,6 +263,16 @@ do_install() {
     wait_tries=$((wait_tries + 1))
   done
   bootout_if_loaded "com.ruskkserv.skkserv"
+  # 旧 ruskkserv プロセスが残っている場合はポート (:1178) 解放を待機し、Address already in use を防止する
+  /usr/bin/pkill -TERM -u "$(id -u)" -x ruskkserv 2>/dev/null || true
+  wait_tries=0
+  while [ "$wait_tries" -lt 10 ]; do
+    if ! /usr/bin/pgrep -u "$(id -u)" -x ruskkserv >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.2
+    wait_tries=$((wait_tries + 1))
+  done
   bootout_if_loaded "com.ruskkserv.rotate-logs"
 
   launchctl enable "$DOMAIN/com.ruskkserv.yaskkserv2" 2>/dev/null || true

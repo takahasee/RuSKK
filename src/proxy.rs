@@ -486,6 +486,9 @@ async fn handle_client(
                     continue;
                 }
 
+                // すでに UTF-8 化済みの見出し語で上流リクエストを構築し、バックエンドごとの重複 EUC デコードを省く
+                let utf8_req = Request::Lookup(midashi_str.as_bytes());
+
                 // 接頭語（例: "さい>", "ちょう>", "ご>"）および接尾語（例: ">せい", ">ひ", ">てき", ">わたs"）の専用処理。
                 // SKK の仕様上、接頭語・接尾語は `>` を含む見出し語として辞書に登録されており、候補文字列には `>` を含めない。
                 // yaskkserv2 を最優先で照会し、ミス時のみ `>` を除いた読みで azoo-key-skkserv を照会する。
@@ -494,7 +497,7 @@ async fn handle_client(
                 {
                     let resp_to_send = lookup_affix(
                         &proxy,
-                        &request,
+                        &utf8_req,
                         &midashi_str,
                         inner,
                         lookup_start,
@@ -502,8 +505,7 @@ async fn handle_client(
                     )
                     .await;
                     trace!(?peer, kind = ?midashi_kind, resp = ?String::from_utf8_lossy(&resp_to_send), "sending affix response to client");
-                    if is_found(&resp_to_send) {
-                        let resp_arc: Arc<[u8]> = Arc::from(resp_to_send.as_bytes());
+                    if let Some(resp_arc) = resp_to_send.into_shared_found() {
                         proxy.lookup_cache.insert_by_ref(
                             ctx_key,
                             &midashi_str,
@@ -514,7 +516,7 @@ async fn handle_client(
                         );
                         write_client_response(&mut writer, &resp_arc).await?;
                     } else {
-                        write_client_response(&mut writer, &resp_to_send).await?;
+                        write_client_response(&mut writer, b"4\n").await?;
                     }
                     conn_last_lookup_time = Some(Instant::now());
                     continue;
@@ -524,7 +526,7 @@ async fn handle_client(
                     BackendOrder::Yaskkserv2First => {
                         handle_lookup_yaskkserv2_first(
                             &proxy,
-                            &request,
+                            &utf8_req,
                             &midashi_str,
                             ctx_ref,
                             lookup_start,
@@ -535,7 +537,7 @@ async fn handle_client(
                     BackendOrder::AzookeyFirst => {
                         handle_lookup_azookey_first(
                             &proxy,
-                            &request,
+                            &utf8_req,
                             &midashi_str,
                             ctx_ref,
                             lookup_start,
@@ -556,24 +558,24 @@ async fn handle_client(
                 }
 
                 trace!(?peer, resp = ?String::from_utf8_lossy(&outcome.response), "sending response to client");
-                if !outcome.skip_cache && is_found(&outcome.response) {
-                    let resp_arc: Arc<[u8]> = Arc::from(outcome.response.as_bytes());
-                    let effective_ctx_key = if outcome.context_matched {
-                        ctx_key
-                    } else {
-                        None
-                    };
-                    proxy.lookup_cache.insert_by_ref(
-                        effective_ctx_key,
-                        &midashi_str,
-                        crate::cache::CachedLookup {
-                            response: Arc::clone(&resp_arc),
-                            top_candidate: outcome.top_candidate,
-                        },
-                    );
+                let skip_cache = outcome.skip_cache;
+                let context_matched = outcome.context_matched;
+                let top_candidate = outcome.top_candidate;
+                if let Some(resp_arc) = outcome.response.into_shared_found() {
+                    if !skip_cache {
+                        let effective_ctx_key = if context_matched { ctx_key } else { None };
+                        proxy.lookup_cache.insert_by_ref(
+                            effective_ctx_key,
+                            &midashi_str,
+                            crate::cache::CachedLookup {
+                                response: Arc::clone(&resp_arc),
+                                top_candidate,
+                            },
+                        );
+                    }
                     write_client_response(&mut writer, &resp_arc).await?;
                 } else {
-                    write_client_response(&mut writer, &outcome.response).await?;
+                    write_client_response(&mut writer, b"4\n").await?;
                 }
                 conn_last_lookup_time = Some(Instant::now());
             }
@@ -649,11 +651,12 @@ async fn handle_client(
                     continue;
                 }
 
+                let utf8_comp_req = Request::Completion(prefix_str.as_bytes());
                 let (mut response, hit) = if is_affix_comp {
                     // 接尾語補完（例: `4>せ `）などは SKK 辞書を持つ yaskkserv2 へ直接照会
                     let (resp, ok) = lookup_single_backend(
                         &proxy.yaskkserv2,
-                        &request,
+                        &utf8_comp_req,
                         start,
                         overall_deadline,
                     )
@@ -669,10 +672,12 @@ async fn handle_client(
                 } else {
                     match proxy.backend_order {
                         BackendOrder::Yaskkserv2First => {
-                            lookup_yaskkserv2_first(&proxy, &request, start, overall_deadline).await
+                            lookup_yaskkserv2_first(&proxy, &utf8_comp_req, start, overall_deadline)
+                                .await
                         }
                         BackendOrder::AzookeyFirst => {
-                            lookup_azookey_first(&proxy, &request, start, overall_deadline).await
+                            lookup_azookey_first(&proxy, &utf8_comp_req, start, overall_deadline)
+                                .await
                         }
                     }
                 };
@@ -691,15 +696,14 @@ async fn handle_client(
                                 &upstream_cands,
                                 proxy.context_ranking,
                             )
-                            .map(|ranked| RawResponse::Bytes(format_candidates_response_str(&ranked)))
+                            .map(|ranked| RawResponse::from_candidates(&ranked))
                     };
                     if let Some(new_response) = new_response_opt {
                         response = new_response;
                     }
                 }
                 trace!(?peer, ?hit, resp = ?String::from_utf8_lossy(&response), "completion upstream response");
-                if is_found(&response) {
-                    let resp_arc: Arc<[u8]> = Arc::from(response.as_bytes());
+                if let Some(resp_arc) = response.into_shared_found() {
                     proxy.lookup_cache.insert_completion_by_ref(
                         comp_ctx_key,
                         &prefix_str,
@@ -707,7 +711,7 @@ async fn handle_client(
                     );
                     write_client_response(&mut writer, &resp_arc).await?;
                 } else {
-                    write_client_response(&mut writer, &response).await?;
+                    write_client_response(&mut writer, b"4\n").await?;
                 }
             }
         }
@@ -726,19 +730,36 @@ async fn write_client_response(
     }
 }
 
-/// ミス応答（`4\n`）でのヒープ確保を完全にゼロ化するための軽量レスポンス表現。
+/// ミス応答（`4\n`）でのヒープ確保をゼロ化し、ヒット応答も単一 `Arc<[u8]>` 確保のみでキャッシュと直接共有するレスポンス表現。
 enum RawResponse {
     NotFound,
-    Bytes(Vec<u8>),
+    Shared(Arc<[u8]>),
 }
 
 impl RawResponse {
     #[inline]
     fn from_backend_slice(resp: &[u8]) -> Self {
-        if resp == b"4\n" {
+        if !is_found(resp) {
             Self::NotFound
         } else {
-            Self::Bytes(resp.to_vec())
+            Self::Shared(Arc::from(resp))
+        }
+    }
+
+    #[inline]
+    fn from_candidates(candidates: &[&str]) -> Self {
+        if candidates.is_empty() {
+            Self::NotFound
+        } else {
+            Self::Shared(Arc::from(format_candidates_response_str(candidates)))
+        }
+    }
+
+    #[inline]
+    fn into_shared_found(self) -> Option<Arc<[u8]>> {
+        match self {
+            Self::Shared(arc) if is_found(&arc) => Some(arc),
+            _ => None,
         }
     }
 
@@ -746,7 +767,7 @@ impl RawResponse {
     fn as_bytes(&self) -> &[u8] {
         match self {
             Self::NotFound => b"4\n",
-            Self::Bytes(v) => v.as_slice(),
+            Self::Shared(arc) => arc.as_ref(),
         }
     }
 }
@@ -801,7 +822,9 @@ fn extract_context_top_candidate(
 }
 
 /// 候補スライスに対し、必要に応じてシステム辞書／頻度／文脈共起による並び替えとキャッシュ前登録を行い、レスポンスを生成する。
-fn rank_candidates_to_response(
+/// `unchanged_raw` が渡されており、かつ並び替え後も候補順が不変であった場合は再フォーマットを省略し `unchanged_raw` をそのまま再利用する。
+#[allow(clippy::too_many_arguments)]
+fn rank_candidates_to_response_with_raw(
     proxy: &Proxy,
     ctx_ref: &[Arc<str>],
     lookup_start: Instant,
@@ -809,6 +832,7 @@ fn rank_candidates_to_response(
     rank_midashi: &str,
     cands: &[&str],
     first_cold_skipped: bool,
+    unchanged_raw: Option<RawResponse>,
 ) -> LookupOutcome {
     if cands.is_empty() {
         return LookupOutcome {
@@ -831,7 +855,7 @@ fn rank_candidates_to_response(
             overall_deadline,
             FFI_DEADLINE_MARGIN,
         );
-        let (ranked, had_skipped, context_matched) = rank_with_budget_and_prewarm(
+        let (reordered_opt, had_skipped, context_matched) = rank_with_budget_and_prewarm_cow(
             &proxy.predictor,
             ctx_ref,
             rank_midashi,
@@ -839,12 +863,25 @@ fn rank_candidates_to_response(
             proxy.annotation_priority,
             ffi_deadline,
         );
-        let top_candidate = extract_context_top_candidate(ranked.first().copied(), &proxy.predictor);
-        LookupOutcome {
-            response: RawResponse::Bytes(format_candidates_response_str(&ranked)),
-            top_candidate,
-            skip_cache: had_skipped || first_cold_skipped,
-            context_matched,
+        if let Some(ranked) = reordered_opt {
+            let top_candidate =
+                extract_context_top_candidate(ranked.first().copied(), &proxy.predictor);
+            LookupOutcome {
+                response: RawResponse::from_candidates(&ranked),
+                top_candidate,
+                skip_cache: had_skipped || first_cold_skipped,
+                context_matched,
+            }
+        } else {
+            let top_candidate =
+                extract_context_top_candidate(cands.first().copied(), &proxy.predictor);
+            let response = unchanged_raw.unwrap_or_else(|| RawResponse::from_candidates(cands));
+            LookupOutcome {
+                response,
+                top_candidate,
+                skip_cache: had_skipped || first_cold_skipped,
+                context_matched,
+            }
         }
     } else {
         if first_cold_skipped
@@ -857,13 +894,36 @@ fn rank_candidates_to_response(
             )]);
         }
         let top_candidate = extract_context_top_candidate(cands.first().copied(), &proxy.predictor);
+        let response = unchanged_raw.unwrap_or_else(|| RawResponse::from_candidates(cands));
         LookupOutcome {
-            response: RawResponse::Bytes(format_candidates_response_str(cands)),
+            response,
             top_candidate,
             skip_cache: first_cold_skipped,
             context_matched: false,
         }
     }
+}
+
+#[inline]
+fn rank_candidates_to_response(
+    proxy: &Proxy,
+    ctx_ref: &[Arc<str>],
+    lookup_start: Instant,
+    overall_deadline: Duration,
+    rank_midashi: &str,
+    cands: &[&str],
+    first_cold_skipped: bool,
+) -> LookupOutcome {
+    rank_candidates_to_response_with_raw(
+        proxy,
+        ctx_ref,
+        lookup_start,
+        overall_deadline,
+        rank_midashi,
+        cands,
+        first_cold_skipped,
+        None,
+    )
 }
 
 /// 送りなし見出しの変換候補に混入した送りあり重複候補（例: `おおもり` の `大盛り`）を除外する。
@@ -1011,23 +1071,74 @@ async fn finalize_raw_response(
         });
 
     if has_multiple_candidates(&response) && (should_rank || strict_candidate) {
-        let cands = parse_candidates_borrowed(&response);
-        if !cands.is_empty() {
-            let orig_len = cands.len();
-            let remaining = overall_deadline.saturating_sub(lookup_start.elapsed());
-            let filtered =
-                filter_okuri_nashi_candidates(proxy, rank_midashi, cands, remaining).await;
-            if should_rank || filtered.len() < orig_len {
-                return rank_candidates_to_response(
-                    proxy,
-                    ctx_ref,
-                    lookup_start,
-                    overall_deadline,
-                    rank_midashi,
-                    &filtered,
-                    first_cold_skipped,
-                );
+        let (filtered_owned, was_filtered): (Vec<String>, bool) = {
+            let cands = parse_candidates_borrowed(&response);
+            if cands.is_empty() {
+                (Vec::new(), false)
+            } else {
+                let orig_len = cands.len();
+                let remaining = overall_deadline.saturating_sub(lookup_start.elapsed());
+                let filtered =
+                    filter_okuri_nashi_candidates(proxy, rank_midashi, cands, remaining).await;
+                let was_f = filtered.len() < orig_len;
+                if should_rank || was_f {
+                    // response を move 可能にするため、借用スライスが不要な unchanged パスでは
+                    // 先にインデックス範囲ではなく response 借用スコープ内でランキング評価を行う
+                    let ffi_deadline = should_rank.then(|| {
+                        compute_ffi_deadline(
+                            lookup_start.elapsed(),
+                            overall_deadline,
+                            FFI_DEADLINE_MARGIN,
+                        )
+                    });
+                    if let Some(dl) = ffi_deadline {
+                        let (reordered_opt, had_skipped, context_matched) =
+                            rank_with_budget_and_prewarm_cow(
+                                &proxy.predictor,
+                                ctx_ref,
+                                rank_midashi,
+                                &filtered,
+                                proxy.annotation_priority,
+                                dl,
+                            );
+                        let top_candidate = extract_context_top_candidate(
+                            reordered_opt
+                                .as_deref()
+                                .unwrap_or(&filtered)
+                                .first()
+                                .copied(),
+                            &proxy.predictor,
+                        );
+                        let new_resp_opt = match reordered_opt {
+                            Some(ref ranked) => Some(RawResponse::from_candidates(ranked)),
+                            None if was_f => Some(RawResponse::from_candidates(&filtered)),
+                            None => None,
+                        };
+                        drop(filtered);
+                        return LookupOutcome {
+                            response: new_resp_opt.unwrap_or(response),
+                            top_candidate,
+                            skip_cache: had_skipped || first_cold_skipped,
+                            context_matched,
+                        };
+                    }
+                    (filtered.into_iter().map(str::to_owned).collect(), was_f)
+                } else {
+                    (Vec::new(), false)
+                }
             }
+        };
+        if was_filtered && !filtered_owned.is_empty() {
+            let refs: Vec<&str> = filtered_owned.iter().map(String::as_str).collect();
+            return rank_candidates_to_response(
+                proxy,
+                ctx_ref,
+                lookup_start,
+                overall_deadline,
+                rank_midashi,
+                &refs,
+                first_cold_skipped,
+            );
         }
     }
 
@@ -1075,8 +1186,31 @@ async fn expand_azookey_okuri(
         return None;
     }
 
+    // 単一バリエーション（例: アスタリスク明示送り `ねあ*げ`）は JoinSet / spawn オーバーヘッドなしで直接照会
+    if variations.len() == 1 {
+        let var = variations.into_iter().next().unwrap();
+        let okuri_req = Request::Lookup(var.query_midashi.as_bytes());
+        let Ok(Some(okuri_resp)) = azookey
+            .query_with_visitor(&okuri_req, okuri_timeout, |resp| {
+                is_found(resp).then(|| resp.to_vec())
+            })
+            .await
+        else {
+            return None;
+        };
+        let raw_cands = parse_candidates_borrowed(&okuri_resp);
+        let stem_cands = crate::okuri::extract_stem_candidates_borrowed(
+            &raw_cands,
+            &var.okuri_suffix,
+            &var.query_midashi,
+        );
+        return (!stem_cands.is_empty())
+            .then(|| stem_cands.into_iter().map(str::to_owned).collect());
+    }
+
     // azoo-key-skkserv のコネクションプールを活用し、全活用形を完全並行照会
     // JoinSet により、ヘッジタイムアウト等でこの Future がドロップされても配下タスクを自動 abort する
+    let total_vars = variations.len();
     let mut join_set = tokio::task::JoinSet::new();
     for (idx, var) in variations.into_iter().enumerate() {
         let backend = azookey.clone();
@@ -1091,38 +1225,38 @@ async fn expand_azookey_okuri(
         });
     }
 
-    let mut query_results = Vec::with_capacity(join_set.len());
+    // 元のインデックス位置へ直接格納することで完了後の sort_by_key を不要化
+    let mut ordered_hits: Vec<Option<(Vec<u8>, crate::okuri::OkuriVariation)>> =
+        (0..total_vars).map(|_| None).collect();
     while let Some(res) = join_set.join_next().await {
-        if let Ok(item) = res {
-            query_results.push(item);
+        if let Ok((idx, Ok(Some(okuri_resp)), var)) = res
+            && idx < ordered_hits.len()
+        {
+            ordered_hits[idx] = Some((okuri_resp, var));
         }
     }
-    // 活用の優先順位（order_suffixes_for_stem）を保持するため、元のインデックス順に整列
-    query_results.sort_by_key(|(idx, _, _)| *idx);
 
     let mut unique_stems: Vec<&str> = Vec::new();
     let mut seen: Option<FxHashSet<&str>> = None;
-    for (_, res, var) in &query_results {
-        if let Ok(Some(okuri_resp)) = res {
-            let raw_cands = parse_candidates_borrowed(okuri_resp);
-            let stem_cands = crate::okuri::extract_stem_candidates_borrowed(
-                &raw_cands,
-                &var.okuri_suffix,
-                &var.query_midashi,
-            );
+    for (okuri_resp, var) in ordered_hits.iter().flatten() {
+        let raw_cands = parse_candidates_borrowed(okuri_resp);
+        let stem_cands = crate::okuri::extract_stem_candidates_borrowed(
+            &raw_cands,
+            &var.okuri_suffix,
+            &var.query_midashi,
+        );
 
-            trace!(
-                midashi = ?midashi_str,
-                query = ?var.query_midashi,
-                suffix = ?var.okuri_suffix,
-                resp = ?String::from_utf8_lossy(okuri_resp),
-                stems = ?stem_cands,
-                "okuri variation checked"
-            );
+        trace!(
+            midashi = ?midashi_str,
+            query = ?var.query_midashi,
+            suffix = ?var.okuri_suffix,
+            resp = ?String::from_utf8_lossy(okuri_resp),
+            stems = ?stem_cands,
+            "okuri variation checked"
+        );
 
-            for stem in stem_cands {
-                crate::encoding::push_unique_str(&mut unique_stems, &mut seen, stem);
-            }
+        for stem in stem_cands {
+            crate::encoding::push_unique_str(&mut unique_stems, &mut seen, stem);
         }
     }
 
@@ -1131,6 +1265,11 @@ async fn expand_azookey_okuri(
     } else {
         Some(unique_stems.into_iter().map(str::to_owned).collect())
     }
+}
+
+enum YaskkFirstLookupResult {
+    Raw(RawResponse),
+    AzookeyOkuriStems(Vec<String>),
 }
 
 /// `yaskkserv2` 優先モード時に `azoo-key-skkserv` へフォールバックするヘルパー。
@@ -1143,40 +1282,36 @@ async fn query_azookey_fallback(
     is_okuri_candidate: bool,
     start: Instant,
     overall_deadline: Duration,
-) -> (RawResponse, Option<Vec<String>>, BackendHit) {
+) -> YaskkFirstLookupResult {
     if is_okuri_candidate
         && let Some(stems) =
             expand_azookey_okuri(&proxy.azookey, midashi_str, start, overall_deadline).await
     {
-        let refs: Vec<&str> = stems.iter().map(|s| s.as_str()).collect();
-        let resp = RawResponse::Bytes(format_candidates_response_str(&refs));
-        return (resp, Some(stems), BackendHit::Azookey);
+        return YaskkFirstLookupResult::AzookeyOkuriStems(stems);
     }
 
     let remaining = overall_deadline.saturating_sub(start.elapsed());
     let azoo_timeout = proxy.azookey.timeout.min(remaining);
     if azoo_timeout.is_zero() {
-        return (RawResponse::NotFound, None, BackendHit::None);
+        return YaskkFirstLookupResult::Raw(RawResponse::NotFound);
     }
 
     match query_backend_raw(&proxy.azookey, request, azoo_timeout).await {
         Ok(response) => {
-            let hit = if is_found(&response) {
+            if is_found(&response) {
                 debug!(
                     backend = %proxy.azookey.name,
                     elapsed_ms = start.elapsed().as_millis(),
                     "hit"
                 );
-                BackendHit::Azookey
             } else {
                 debug!(
                     backend = %proxy.azookey.name,
                     elapsed_ms = start.elapsed().as_millis(),
                     "miss"
                 );
-                BackendHit::None
-            };
-            (response, None, hit)
+            }
+            YaskkFirstLookupResult::Raw(response)
         }
         Err(err) => {
             warn!(
@@ -1185,7 +1320,7 @@ async fn query_azookey_fallback(
                 elapsed_ms = start.elapsed().as_millis(),
                 "azookey fallback failed"
             );
-            (RawResponse::NotFound, None, BackendHit::None)
+            YaskkFirstLookupResult::Raw(RawResponse::NotFound)
         }
     }
 }
@@ -1198,11 +1333,11 @@ async fn lookup_yaskkserv2_then_azookey(
     is_okuri_candidate: bool,
     start: Instant,
     overall_deadline: Duration,
-) -> (RawResponse, Option<Vec<String>>, BackendHit) {
+) -> YaskkFirstLookupResult {
     let remaining_overall = overall_deadline.saturating_sub(start.elapsed());
     if remaining_overall.is_zero() {
         debug!("overall deadline reached before lookup, returning not found immediately");
-        return (RawResponse::NotFound, None, BackendHit::None);
+        return YaskkFirstLookupResult::Raw(RawResponse::NotFound);
     }
 
     let yaskk_timeout = proxy.yaskkserv2.timeout.min(remaining_overall);
@@ -1216,7 +1351,7 @@ async fn lookup_yaskkserv2_then_azookey(
             tokio::select! {
                 res = &mut yaskk_fut => {
                     if let Some(resp) = interpret_backend_result(&proxy.yaskkserv2, start, res) {
-                        return (resp, None, BackendHit::Yaskkserv2);
+                        return YaskkFirstLookupResult::Raw(resp);
                     }
                     false
                 }
@@ -1226,7 +1361,7 @@ async fn lookup_yaskkserv2_then_azookey(
             if let Some(resp) =
                 interpret_backend_result(&proxy.yaskkserv2, start, yaskk_fut.as_mut().await)
             {
-                return (resp, None, BackendHit::Yaskkserv2);
+                return YaskkFirstLookupResult::Raw(resp);
             }
             false
         };
@@ -1260,7 +1395,7 @@ async fn lookup_yaskkserv2_then_azookey(
                 };
 
                 if let Some(resp) = interpret_backend_result(&proxy.yaskkserv2, start, yaskk_res) {
-                    return (resp, None, BackendHit::Yaskkserv2);
+                    return YaskkFirstLookupResult::Raw(resp);
                 }
                 return match azoo_opt {
                     Some(res) => res,
@@ -1270,7 +1405,7 @@ async fn lookup_yaskkserv2_then_azookey(
             if let Some(resp) =
                 interpret_backend_result(&proxy.yaskkserv2, start, yaskk_fut.as_mut().await)
             {
-                return (resp, None, BackendHit::Yaskkserv2);
+                return YaskkFirstLookupResult::Raw(resp);
             }
         }
     }
@@ -1301,7 +1436,7 @@ async fn handle_lookup_yaskkserv2_first(
     let is_okuri_candidate =
         proxy.okuri_expansion && crate::okuri::has_okuri_variations(midashi_str);
 
-    let (response, okuri_stems_opt, hit) = lookup_yaskkserv2_then_azookey(
+    match lookup_yaskkserv2_then_azookey(
         proxy,
         request,
         midashi_str,
@@ -1309,43 +1444,42 @@ async fn handle_lookup_yaskkserv2_first(
         lookup_start,
         overall_deadline,
     )
-    .await;
-
-    if !is_found(&response) {
-        return LookupOutcome {
-            response,
-            top_candidate: None,
-            skip_cache: false,
-            context_matched: false,
-        };
-    }
-
-    if hit == BackendHit::Azookey
-        && let Some(stems) = okuri_stems_opt
-    {
-        let stem_refs: Vec<&str> = stems.iter().map(|s| s.as_str()).collect();
-        let norm_midashi = crate::okuri::normalize_okuri_midashi_key(midashi_str);
-        return rank_candidates_to_response(
-            proxy,
-            ctx_ref,
-            lookup_start,
-            overall_deadline,
-            &norm_midashi,
-            &stem_refs,
-            false,
-        );
-    }
-
-    finalize_raw_response(
-        proxy,
-        ctx_ref,
-        lookup_start,
-        overall_deadline,
-        midashi_str,
-        response,
-        false,
-    )
     .await
+    {
+        YaskkFirstLookupResult::AzookeyOkuriStems(stems) => {
+            let stem_refs: Vec<&str> = stems.iter().map(|s| s.as_str()).collect();
+            let norm_midashi = crate::okuri::normalize_okuri_midashi_key(midashi_str);
+            rank_candidates_to_response(
+                proxy,
+                ctx_ref,
+                lookup_start,
+                overall_deadline,
+                &norm_midashi,
+                &stem_refs,
+                false,
+            )
+        }
+        YaskkFirstLookupResult::Raw(response) => {
+            if !is_found(&response) {
+                return LookupOutcome {
+                    response,
+                    top_candidate: None,
+                    skip_cache: false,
+                    context_matched: false,
+                };
+            }
+            finalize_raw_response(
+                proxy,
+                ctx_ref,
+                lookup_start,
+                overall_deadline,
+                midashi_str,
+                response,
+                false,
+            )
+            .await
+        }
+    }
 }
 
 /// `BackendOrder::AzookeyFirst`（従来順・ロールバックモード）の通常変換パス
@@ -1591,7 +1725,7 @@ async fn lookup_affix(
     if found && is_found(&response) {
         if contains_okuri_bracket_block(&response) {
             let unpacked = crate::encoding::parse_candidates_unpacked_borrowed(&response);
-            response = RawResponse::Bytes(format_candidates_response_str(&unpacked));
+            response = RawResponse::from_candidates(&unpacked);
         }
         if has_multiple_candidates(&response) {
             let should_rank = {
@@ -1599,13 +1733,24 @@ async fn lookup_affix(
                 guard.should_rank(&[] as &[&str], midashi_str)
             };
             if should_rank {
-                let cands = parse_candidates_borrowed(&response);
-                if !cands.is_empty() {
-                    let ranked = {
+                let new_resp_opt = {
+                    let cands = parse_candidates_borrowed(&response);
+                    if !cands.is_empty() {
                         let guard = proxy.predictor.read().unwrap_or_else(|e| e.into_inner());
-                        guard.rank_candidates_borrowed(&[] as &[&str], midashi_str, &cands, false)
-                    };
-                    response = RawResponse::Bytes(format_candidates_response_str(&ranked));
+                        let (reordered_opt, _, _) = guard.rank_candidates_borrowed_cow(
+                            &[] as &[&str],
+                            midashi_str,
+                            &cands,
+                            false,
+                            None,
+                        );
+                        reordered_opt.map(|ranked| RawResponse::from_candidates(&ranked))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(new_resp) = new_resp_opt {
+                    response = new_resp;
                 }
             }
         }
@@ -1633,7 +1778,7 @@ async fn lookup_affix(
                 }
             }
             if !sanitized.is_empty() {
-                return RawResponse::Bytes(format_candidates_response_str(&sanitized));
+                return RawResponse::from_candidates(&sanitized);
             }
         }
     }
@@ -1695,17 +1840,17 @@ fn compute_ffi_deadline(
     std::time::Instant::now() + budget
 }
 
-fn rank_with_budget_and_prewarm<'a, S: AsRef<str>>(
+fn rank_with_budget_and_prewarm_cow<'a, S: AsRef<str>>(
     predictor: &SharedPredictor,
     context: &[S],
     midashi: &str,
     candidates: &[&'a str],
     annotation_priority: bool,
     ffi_deadline: std::time::Instant,
-) -> (Vec<&'a str>, bool, bool) {
-    let (ranked, skipped_cold, context_matched) = {
+) -> (Option<Vec<&'a str>>, bool, bool) {
+    let (reordered_opt, skipped_cold, context_matched) = {
         let guard = predictor.read().unwrap_or_else(|e| e.into_inner());
-        guard.rank_candidates_borrowed_detailed(
+        guard.rank_candidates_borrowed_cow(
             context,
             midashi,
             candidates,
@@ -1722,7 +1867,7 @@ fn rank_with_budget_and_prewarm<'a, S: AsRef<str>>(
                 .map(|cand| (cand.to_string(), Some(midashi_owned.clone()))),
         );
     }
-    (ranked, had_skipped, context_matched)
+    (reordered_opt, had_skipped, context_matched)
 }
 
 fn interpret_backend_result(

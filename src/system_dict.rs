@@ -445,10 +445,11 @@ impl SystemDictCache {
             return Some(false);
         }
 
-        if let Ok(mut guard) = self.cache.lock()
-            && let Some(&res) = guard.get_borrowed(word)
         {
-            return Some(res);
+            let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&res) = guard.get_borrowed(word) {
+                return Some(res);
+            }
         }
 
         if !allow_cold_ffi || ffi_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
@@ -458,7 +459,8 @@ impl SystemDictCache {
         let _fg = track_foreground.then(ForegroundWaiterGuard::new);
         let res = query_system_dict_definition_budgeted(word, ffi_deadline)?;
 
-        if let Ok(mut guard) = self.cache.lock() {
+        {
+            let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             guard.upsert_with(word, res, || Arc::from(word));
         }
 
@@ -966,7 +968,7 @@ impl ReadingCache {
     }
 
     fn get(&self, word: &str) -> Option<Option<String>> {
-        let mut guard = self.cache.lock().ok()?;
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .get_borrowed(word)
             .map(|opt| opt.as_deref().map(str::to_string))
@@ -977,9 +979,8 @@ impl ReadingCache {
             return;
         }
         let val = value.map(Arc::from);
-        if let Ok(mut guard) = self.cache.lock() {
-            guard.upsert_with(word, val, || Arc::from(word));
-        }
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.upsert_with(word, val, || Arc::from(word));
     }
 }
 
@@ -1504,20 +1505,29 @@ pub fn morphological_context_fallbacks(word: &str) -> MorphFallbackList {
     const MAX_MORPH_CACHE: usize = 4_096;
     static MORPH_CACHE: OnceLock<Mutex<MorphLruMap>> = OnceLock::new();
 
-    if word.chars().count() < 2 || word.len() > 128 {
+    if word.chars().count() < 2
+        || word.len() > 128
+        || !word.chars().any(|c| {
+            crate::okuri::is_kanji(c)
+                || ('\u{3041}'..='\u{3096}').contains(&c)
+                || ('\u{30A1}'..='\u{30F6}').contains(&c)
+        })
+    {
         return Arc::from([]);
     }
 
     let cache = MORPH_CACHE.get_or_init(|| Mutex::new(LruCore::new(MAX_MORPH_CACHE)));
-    if let Ok(mut guard) = cache.lock()
-        && let Some(cached) = guard.get_borrowed(word)
     {
-        return Arc::clone(cached);
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.get_borrowed(word) {
+            return Arc::clone(cached);
+        }
     }
 
     let cands: Arc<[Arc<str>]> = Arc::from(run_sync_ffi(|| segment_and_extract_heads_macos(word)));
 
-    if let Ok(mut guard) = cache.lock() {
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         let inserted = Arc::clone(&cands);
         guard.upsert_with(word, inserted, || Arc::from(word));
     }

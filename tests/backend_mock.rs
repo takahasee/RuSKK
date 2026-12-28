@@ -263,3 +263,27 @@ async fn backend_discards_polluted_connection_with_trailing_buffer() {
 
     srv_handle.abort();
 }
+
+#[tokio::test]
+async fn backend_normalizes_crlf_and_rejects_nul_byte_in_response() {
+    // 1. CRLF で応答するバックエンドが `\n` に正規化されること
+    let crlf_addr = spawn_mock(|_| "1/日本/\r\n".as_bytes().to_vec()).await;
+    let crlf_backend = Backend::new(
+        "mock-crlf",
+        crlf_addr,
+        UpstreamEncoding::Utf8,
+        Duration::from_secs(1),
+    );
+    let resp = crlf_backend.query(&Request::Lookup(b"nihon")).await.unwrap();
+    assert_eq!(resp, "1/日本/\n".as_bytes());
+
+    // 2. NUL バイトを含む汚染応答がエラーとして拒否されること
+    let nul_addr = spawn_mock(|_| b"1/ab\0cd/\n".to_vec()).await;
+    let nul_backend = Backend::new(
+        "mock-nul",
+        nul_addr,
+        UpstreamEncoding::Utf8,
+        Duration::from_secs(1),
+    );
+    assert!(nul_backend.query(&Request::Lookup(b"test")).await.is_err());
+}

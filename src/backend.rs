@@ -48,18 +48,21 @@ pub struct Backend {
 pub enum BackendError {
     #[error("{backend}: connect failed: {source}")]
     Connect {
-        backend: String,
+        backend: Arc<str>,
         source: std::io::Error,
     },
     #[error("{backend}: timed out after {timeout:?}")]
-    Timeout { backend: String, timeout: Duration },
+    Timeout {
+        backend: Arc<str>,
+        timeout: Duration,
+    },
     #[error("{backend}: I/O error: {source}")]
     Io {
-        backend: String,
+        backend: Arc<str>,
         source: std::io::Error,
     },
     #[error("{backend}: empty response")]
-    EmptyResponse { backend: String },
+    EmptyResponse { backend: Arc<str> },
 }
 
 impl Backend {
@@ -91,7 +94,7 @@ impl Backend {
                 })
             }
             Err(source) => Err(BackendError::Connect {
-                backend: self.name.to_string(),
+                backend: Arc::clone(&self.name),
                 source,
             }),
         }
@@ -249,7 +252,7 @@ impl Backend {
             }
 
             Err(last_err.unwrap_or_else(|| BackendError::EmptyResponse {
-                backend: self.name.to_string(),
+                backend: Arc::clone(&self.name),
             }))
         })
         .await;
@@ -257,7 +260,7 @@ impl Backend {
         match res {
             Ok(inner) => inner,
             Err(_) => Err(BackendError::Timeout {
-                backend: self.name.to_string(),
+                backend: Arc::clone(&self.name),
                 timeout: timeout_duration,
             }),
         }
@@ -273,7 +276,7 @@ impl Backend {
             debug!(backend = %self.name, attempt, error = %source, "write failed on connection, resetting");
             return Err((
                 BackendError::Io {
-                    backend: self.name.to_string(),
+                    backend: Arc::clone(&self.name),
                     source,
                 },
                 true,
@@ -288,7 +291,7 @@ impl Backend {
                     warn!(backend = %self.name, len = conn.scratch.len(), "backend response exceeds max bytes");
                     return Err((
                         BackendError::EmptyResponse {
-                            backend: self.name.to_string(),
+                            backend: Arc::clone(&self.name),
                         },
                         false,
                     ));
@@ -297,10 +300,26 @@ impl Backend {
                     debug!(backend = %self.name, attempt, len = conn.scratch.len(), "backend response missing newline (EOF), resetting");
                     return Err((
                         BackendError::EmptyResponse {
-                            backend: self.name.to_string(),
+                            backend: Arc::clone(&self.name),
                         },
                         true,
                     ));
+                }
+                // バックエンド応答内の NUL バイト混入を拒否（クライアントの CString 途中切断・汚染防止）
+                if memchr::memchr(0, &conn.scratch).is_some() {
+                    warn!(backend = %self.name, "backend response contains NUL byte, discarding");
+                    return Err((
+                        BackendError::EmptyResponse {
+                            backend: Arc::clone(&self.name),
+                        },
+                        false,
+                    ));
+                }
+                // CRLF で応答するバックエンドとの相互運用のため `\r\n` を `\n` に正規化
+                if conn.scratch.ends_with(b"\r\n") {
+                    let cr_pos = conn.scratch.len() - 2;
+                    conn.scratch[cr_pos] = b'\n';
+                    conn.scratch.pop();
                 }
                 Ok(())
             }
@@ -308,7 +327,7 @@ impl Backend {
                 debug!(backend = %self.name, attempt, "empty response on persistent connection, resetting");
                 Err((
                     BackendError::EmptyResponse {
-                        backend: self.name.to_string(),
+                        backend: Arc::clone(&self.name),
                     },
                     true,
                 ))
@@ -317,7 +336,7 @@ impl Backend {
                 debug!(backend = %self.name, attempt, error = %source, "read error on connection, resetting");
                 Err((
                     BackendError::Io {
-                        backend: self.name.to_string(),
+                        backend: Arc::clone(&self.name),
                         source,
                     },
                     true,

@@ -5,11 +5,12 @@ use std::borrow::Cow;
 /// UTF-8 として解釈した文字列が、実際には EUC-JP の 2 バイト漢字（第 1 バイト `0xC2..=0xDF`, 第 2 バイト `0xA1..=0xBF`:
 /// 例: 「的」`0xC5 0xAA`, 「中」`0xC3 0xBE`, 「比」`0xC8 0xBE` 等）が 2 バイト UTF-8（`U+0080..=U+07FF` のラテン拡張文字等）に
 /// 偶然ビット列一致した偽陽性でないかを判定する。
-/// 日本語文字（ひらがな・カタカナ・漢字・全角記号・絵文字）はすべて 3〜4 バイト UTF-8（`>= U+0800`）であるため、
-/// `U+0080..=U+07FF` が含まれない場合のみ正当な UTF-8（または純粋な ASCII）とみなす。
+/// UTF-8 規格（RFC 3629）上、`U+0080..=U+07FF` の文字は先頭バイト `0xC2..=0xDF` と完全 1 対 1 対応し、
+/// 1/3/4 バイト UTF-8（ASCII・日本語仮名・漢字・全角記号・絵文字）には `0xC2..=0xDF` のバイトが一切出現しないため、
+/// 可変長 `chars()` デコードを省き NEON SIMD 自動ベクトル化される単一バイト範囲検査で判定する。
 #[inline]
 fn is_genuine_utf8(s: &str) -> bool {
-    s.is_ascii() || !s.chars().any(|c| ('\u{0080}'..='\u{07FF}').contains(&c))
+    !s.as_bytes().iter().any(|&b| (0xC2..=0xDF).contains(&b))
 }
 
 /// Decode bytes that may be EUC-JP or already UTF-8 into a UTF-8 String or slice.

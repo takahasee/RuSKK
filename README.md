@@ -39,12 +39,12 @@ macSKK  →  RuSKKserv (:1178, UTF-8)  →  yaskkserv2 (:1179, デフォルト�
    - ユーザー辞書の最新候補順を取り込み、削除済み語彙の履歴も保持するインポートコマンド（`import-user-dict`）と SIGHUP ホットリロードを完備。
 6. **並行クエリプール・インメモリキャッシュ・初回変換耐性・Apple Silicon 最適化**:
    - **接続プール & 並行クエリ・初回変換耐性**: 容量 12 本のノンブロッキング接続プール（失効接続一括破棄＋余剰バッファ残留接続の破棄リカバリ対応）を導入し、送りあり活用展開＋yaskkserv2 並列照会、先頭バックエンド 200ms 超過時の並列ヘッジフォールバック、同期システム辞書 FFI のデッドライン（850ms）内制御＋`block_in_place` 隔離＋単一有界プリウォームワーカー（最大 256 件）に対応。
-   - **インメモリ真の LRU キャッシュ群 (`LookupCache`)**: 通常変換（4,096 件）・見出し補完 `opcode 4`（1,024 件）・`Strict Okuri` 送りありプローブ（2,048 件）のすべてを Safe Rust 製 `FxHasher` + 連続配列双方向リスト (`LruCore::upsert_with`) + 単一連続バッファキー (`CompactLookupKey`) による **$O(1)$ 真の LRU** で管理（`SIGHUP` 時に一括クリア、1 エントリ最大キー 256B / 最大応答 16KiB でメモリ上限も保護）。さらに頻度・文脈マップ本体の `FxHashMap` 化、確定文脈解決結果の世代付きメモ化（`CachedResolvedContext`）、キャッシュ再利用判定のゼロアロケーション走査（`iter_candidates_borrowed`）、スタック優先リクエスト（`WireRequest`）、プール接続スクラッチバッファ再利用（`PooledConn` + `decode_euc_response_to_utf8_scratch` + `RawResponse`）を実装しています。
+   - **インメモリ真の LRU キャッシュ群 (`LookupCache`)**: 通常変換（4,096 件）・見出し補完 `opcode 4`（1,024 件）・`Strict Okuri` 送りありプローブ（2,048 件）のすべてを Safe Rust 製 `FxHasher` + 連続配列双方向リスト (`LruCore::upsert_with`) + 静的ディスパッチ単一 `Arc<str>` キー (`with_encoded_lookup_key`) による **$O(1)$ 真の LRU** で管理（`SIGHUP` 時に一括クリア、1 エントリ最大キー 256B / 最大応答 16KiB でメモリ上限も保護）。さらに頻度・文脈マップ本体の `FxHashMap` 化、確定文脈解決結果の世代付きメモ化（`CachedResolvedContext`）、既にスコア降順である候補群のソート・再フォーマット完全スキップ（`rank_candidates_borrowed_cow`）、キャッシュ再利用判定のゼロアロケーション走査（`iter_candidates_borrowed`）、スタック優先リクエスト（`WireRequest`）、プール接続スクラッチバッファ再利用（`PooledConn` + `decode_euc_response_to_utf8_scratch` + `RawResponse::Shared`）を実装しています。
    - **ゼロコピー & Apple Silicon 最適化**: パースの借用スライス化、EUC-JP 一括 SIMD デコード（`decode_euc_response_to_utf8` / 2バイト UTF-8 衝突回避）、`encode_euc_jp_cow`、ハイブリッド $O(N)$ 重複排除（16 件超で `FxHashSet`）、Apple Silicon 128バイト キャッシュライン整合（`#[repr(align(128))]`）、`memchr` NEON ベクトル走査、Full LTO、`mimalloc` を完備。
 7. **セキュリティと運用の堅牢性**:
    - `yaskkserv2` を `--listen-address 127.0.0.1 --no-daemonize` でループバック限定・フォアグラウンド管理にし、意図しない外部公開とリスポーンループを根絶。起動スクリプト（`scripts/wait-and-run-ruskkserv.sh`）も `yaskkserv2` を `0.2` 秒周期で待機し、`azooKey` GUI 未起動時でもプロキシをブロックせず立ち上げます。
    - 本番 `RUST_LOG` の既定値を `info` とし、入力本文ログは `trace!` + エスケープ出力（`?`）へ隔離。LaunchAgent plist への `Umask`（`0077`）強制、`LOG_DIR`・キャッシュディレクトリ（`0700`）・Google キャッシュ（既存時 `0600`）・seed ファイル（`0600` + 一時ファイル排他・`sync_all`・`rename` によるアトミック保存）・`/usr/bin/pkill -u <uid>` 限定の SIGHUP 送信・plist テンプレートエスケープ（`escape_plist_sed`）・`copytruncate` 方式の自動ログローテーション（`com.ruskkserv.rotate-logs`）・`RuSKKservImporter.app` 署名検証（`codesign --verify --deep --strict`、任意証明書作成用 `scripts/setup-codesign-cert.sh`）を徹底。
-   - skkserv リクエストスマグリング防止（見出し語内空白・制御文字拒否）・超長大見出し語（512B 超）の並列増幅遮断・非通常ファイル（FIFO／デバイス等）読込拒否・同時接続数上限（64）・アイドルタイムアウト（600秒）・`--listen` の `SocketAddr` 検証（非ループバック指定時警告）・オーバーフロー安全な `saturating_*` 計算を実装。
+   - skkserv リクエストスマグリング防止（見出し語内空白・制御文字拒否）・超長大見出し語（512B 超）の並列増幅遮断・バックエンド応答の NUL バイト拒否／CRLF 正規化・seed ファイルのシンボリックリンク追従拒否＆`(dev, ino)` TOCTOU 検証・非通常ファイル（FIFO／デバイス等）読込拒否・同時接続数上限（64）・アイドルタイムアウト（600秒）・`--listen` の `SocketAddr` 検証（非ループバック指定時警告）・オーバーフロー安全な `saturating_*` 計算を実装。
 
 ---
 
@@ -53,7 +53,7 @@ macSKK  →  RuSKKserv (:1178, UTF-8)  →  yaskkserv2 (:1179, デフォルト�
 ### 1. ビルド & テスト
 ```sh
 cargo build --release  # ./target/release/ruskkserv
-cargo test             # 全 105 件のユニット・結合テスト合格を確認
+cargo test             # 全 108 件のユニット・結合テスト合格を確認
 ```
 
 ### 2. LaunchAgent による常駐運用
@@ -348,7 +348,7 @@ Options:
 ### 本プロジェクトのソースコード・同梱プリセット
 [MIT License](LICENSE)
 
-本リポジトリのソースコード・スクリプト類（`FxHasher`・`LruCore`・`CompactLookupKey` 等の独自データ構造を含む）およびバイナリ同梱プリセット（`data/default-seed.json`）はすべて MIT License で提供されています。`data/default-seed.json` は完全手動作成アンカー（スコア `10`、基本 787 キー / 900 ペア）のみで構成されており、外部の学習済みモデルや辞書データに由来するエントリは含みません。
+本リポジトリのソースコード・スクリプト類（`FxHasher` や `LruCore` 等の独自データ構造を含む）およびバイナリ同梱プリセット（`data/default-seed.json`）はすべて MIT License で提供されています。`data/default-seed.json` は完全手動作成アンカー（スコア `10`、基本 787 キー / 900 ペア）のみで構成されており、外部の学習済みモデルや辞書データに由来するエントリは含みません。
 
 ### 依存クレート
 本リポジトリはソースコードのみを公開しており、コンパイル済みバイナリの配布は行いません。リンクされるすべての Rust 依存クレート（`libmimalloc-sys` が静的リンクする C ライブラリ Microsoft `mimalloc`〔`MIT`〕、およびビルド時の手続きマクロ・ビルドスクリプト依存を含む）はパーミッシブライセンス（`MIT`、`MIT OR Apache-2.0` / `Apache-2.0 OR MIT`、`Unlicense OR MIT`、`(Apache-2.0 OR MIT) AND BSD-3-Clause`、`(MIT OR Apache-2.0) AND Unicode-3.0`）であり、コピーレフトライセンスのコードは含みません（独自にビルド済みバイナリを第三者へ再配布する場合のみ、`LICENSE` に加え `encoding_rs` 内の WHATWG Encoding Standard 由来データに対する **BSD-3-Clause** 表示〔`Copyright © WHATWG (Apple, Google, Mozilla, Microsoft).`〕およびリンクされる各依存クレート・ライブラリのライセンス条文・著作権表示の添付が必要となります）。
