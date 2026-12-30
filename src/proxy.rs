@@ -33,7 +33,13 @@ const FFI_DEADLINE_MARGIN: Duration = Duration::from_millis(80);
 /// 1 回のコールド FFI 照会を開始する前に必要な最小残り時間（これ未満なら同期 FFI をスキップ）
 const MIN_COLD_FFI_REMAINING: Duration = Duration::from_millis(25);
 /// 初期化済みの通常リクエスト内で同期コールド FFI 照会に費やす時間の上限
-const MAX_COLD_FFI_BUDGET: Duration = Duration::from_millis(450);
+const MAX_COLD_FFI_BUDGET: Duration = Duration::from_millis(200);
+/// 補完バースト時の同期コールド FFI 予算上限（超過分はバックグラウンド prewarm へ委譲）
+const COMPLETION_BURST_FFI_BUDGET: Duration = Duration::from_millis(15);
+/// 補完バースト判定における直前 Lookup 完了からのしきい値
+const COMPLETION_BURST_LOOKUP_WINDOW: Duration = Duration::from_millis(50);
+/// 2 文字以上の補完（opcode 4）直後に続く前方一致 Lookup をバーストとみなすしきい値
+const COMPLETION_BURST_PREFIX_WINDOW: Duration = Duration::from_millis(50);
 /// 先頭バックエンド応答がこの時間を超えたら、裏で2番目バックエンドのヘッジ照会を並列起動する
 const PRIMARY_HEDGE_DELAY: Duration = Duration::from_millis(200);
 
@@ -82,9 +88,47 @@ struct SharedContextState {
     session_context: Option<(Arc<str>, Instant)>,
     pending_context: Option<PendingContext>,
     resolved_memo: Option<CachedResolvedContext>,
+    /// 2 文字以上の通常見出しに対する直近 `Request::Completion` 応答完了情報
+    last_multi_char_completion: Option<(String, Instant)>,
 }
 
 impl SharedContextState {
+    /// 複数接続プール（macSKK の `SKKServConnectionPool`）を跨いで補完プレビュー連射を検知する。
+    /// 戻り値は `(is_burst, matched_comp_chain)`。
+    fn is_completion_burst_lookup(
+        &self,
+        midashi: &str,
+        is_okuri: bool,
+        lookup_start: Instant,
+        conn_last_lookup_time: Option<Instant>,
+    ) -> (bool, bool) {
+        let same_conn_burst = conn_last_lookup_time
+            .is_some_and(|t| lookup_start.duration_since(t) < COMPLETION_BURST_LOOKUP_WINDOW);
+        let matched_comp_chain = !is_okuri
+            && self
+                .last_multi_char_completion
+                .as_ref()
+                .is_some_and(|(comp_prefix, comp_time)| {
+                    lookup_start.duration_since(*comp_time) < COMPLETION_BURST_PREFIX_WINDOW
+                        && midashi != comp_prefix.as_str()
+                        && midashi.starts_with(comp_prefix.as_str())
+                });
+        (same_conn_burst || matched_comp_chain, matched_comp_chain)
+    }
+
+    /// 補完プレフィックス連鎖に一致した Lookup 完了時に、連鎖ウィンドウを延長する。
+    #[inline]
+    fn refresh_multi_char_completion(&mut self, done_at: Instant) {
+        if let Some((_, ref mut t)) = self.last_multi_char_completion {
+            *t = done_at;
+        }
+    }
+
+    /// 2 文字以上の通常見出しに対する直近補完完了時刻・プレフィックスを記録する。
+    #[inline]
+    fn record_multi_char_completion(&mut self, prefix: String, done_at: Instant) {
+        self.last_multi_char_completion = Some((prefix, done_at));
+    }
     /// 有効期限（CONTEXT_TTL）内の確定文脈を取得する。期限切れの場合はクリアする。
     fn current_context(&mut self, now: Instant) -> Option<Arc<str>> {
         if let Some((_, time)) = self.session_context
@@ -208,9 +252,43 @@ impl Proxy {
         // （macOS の App Nap 解除・補完モデル展開と CoreServices 辞書インデックス初期化・接続プール確立を同時進行させる）
         if proxy.annotation_priority {
             const REPRESENTATIVE_WORDS: &[&str] = &["日本", "時間", "切る", "着る"];
-            crate::system_dict::enqueue_prewarm(
-                REPRESENTATIVE_WORDS.iter().map(|&w| (w.to_string(), None)),
-            );
+            const MAX_FREQ_PREWARM_ENTRIES: usize = 240;
+            let mut entries: Vec<(String, Option<String>)> = REPRESENTATIVE_WORDS
+                .iter()
+                .map(|&w| (w.to_string(), None))
+                .collect();
+            let mut freq_candidates: Vec<(u64, String, String)> = {
+                let guard = proxy.predictor.read().unwrap_or_else(|e| e.into_inner());
+                let mut list = Vec::new();
+                for (midashi, cand_map) in &guard.frequencies {
+                    for (cand, &score) in cand_map {
+                        if score == 0 || cand.contains(';') {
+                            continue;
+                        }
+                        let clean = crate::frequency::clean_candidate(cand);
+                        if !clean.is_empty() {
+                            list.push((score, clean.to_string(), midashi.clone()));
+                        }
+                    }
+                }
+                list
+            };
+            freq_candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+            let mut seen_prewarm: FxHashSet<(String, String)> =
+                FxHashSet::with_capacity_and_hasher(
+                    MAX_FREQ_PREWARM_ENTRIES,
+                    FxBuildHasher::default(),
+                );
+            for (_, cand, midashi) in freq_candidates {
+                if entries.len() >= REPRESENTATIVE_WORDS.len() + MAX_FREQ_PREWARM_ENTRIES {
+                    break;
+                }
+                let key = (cand.clone(), midashi.clone());
+                if seen_prewarm.insert(key) {
+                    entries.push((cand, Some(midashi)));
+                }
+            }
+            crate::system_dict::enqueue_prewarm(entries);
         }
         {
             let warmup_proxy = Arc::clone(&proxy);
@@ -376,23 +454,25 @@ async fn handle_client(
                 let midashi_str = decode_euc_or_utf8(midashi);
                 let midashi_kind = crate::okuri::classify_midashi(&midashi_str);
                 let is_affix = !matches!(midashi_kind, crate::okuri::MidashiKind::Normal(_));
+                let is_okuri =
+                    !is_affix && crate::okuri::parse_okuri_midashi_extended(&midashi_str).is_some();
                 let lookup_start = Instant::now();
 
-                // 同一 TCP コネクション内での直前 Lookup レスポンスからの経過時間を判定。
-                // 50ms 未満の超高速な連続 Lookup は、macSKK の補完候補展開に伴う機械的連射スキャンであるため、
-                // 文脈確定（pending_context の昇格および更新）の対象外として保護する。
-                // （※ Request::Completion 応答時刻は更新しないため、補完直後の高速 Space 変換は通常通り文脈が効く）
-                let is_completion_burst = conn_last_lookup_time
-                    .map(|t| lookup_start.duration_since(t) < Duration::from_millis(50))
-                    .unwrap_or(false);
-
-                // 複数 TCP 接続を跨いで文脈を安全に共有・判定する（同時に解決済みメモも取得）
-                let (session_ctx_snapshot, memo_snapshot) = {
+                // 同一接続 50ms 未満の連続 Lookup または 2 文字以上の補完直後 50ms 未満の前方一致非送り Lookup は
+                // macSKK の補完候補展開に伴う機械的スキャンとみなし、文脈汚染防止と軽量コールド FFI 予算（15ms）を適用する。
+                // （※ 1 文字補完直後の高速 Space 変換は対象外のため通常通り文脈が効き、overall_deadline は 850ms を維持する）
+                let (is_completion_burst, matched_comp_chain, session_ctx_snapshot, memo_snapshot) = {
                     let mut ctx = shared_context.lock().unwrap_or_else(|e| e.into_inner());
+                    let (is_burst, matched_chain) = ctx.is_completion_burst_lookup(
+                        &midashi_str,
+                        is_okuri,
+                        lookup_start,
+                        conn_last_lookup_time,
+                    );
 
                     // 文脈連動（context_ranking）が有効で、かつ補完連射でない場合、
                     // 手動での変換において前回の単語が確定されたかを判定して session_context に昇格する。
-                    let current = if proxy.context_ranking && !is_completion_burst {
+                    let current = if proxy.context_ranking && !is_burst {
                         ctx.on_lookup_start(&midashi_str, lookup_start)
                     } else {
                         ctx.current_context(lookup_start)
@@ -403,7 +483,7 @@ async fn handle_client(
                             .filter(|m| Arc::ptr_eq(&m.raw_word, c) || m.raw_word.as_ref() == c.as_ref())
                             .map(|m| (m.predictor_gen, m.lookup_key.clone()))
                     });
-                    (current, memo)
+                    (is_burst, matched_chain, current, memo)
                 };
 
                 // 文脈共起ルールが存在する正規化文脈キー（完全一致、または形態素解析による右主辞キー）へ解決する。
@@ -482,7 +562,15 @@ async fn handle_client(
                         ctx.on_lookup_result(&midashi_str, Arc::clone(top), lookup_start);
                     }
                     write_client_response(&mut writer, &cached.response).await?;
-                    conn_last_lookup_time = Some(Instant::now());
+                    let done_at = Instant::now();
+                    if matched_comp_chain {
+                        shared_context
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .refresh_multi_char_completion(done_at);
+                    } else {
+                        conn_last_lookup_time = Some(done_at);
+                    }
                     continue;
                 }
 
@@ -518,7 +606,15 @@ async fn handle_client(
                     } else {
                         write_client_response(&mut writer, b"4\n").await?;
                     }
-                    conn_last_lookup_time = Some(Instant::now());
+                    let done_at = Instant::now();
+                    if matched_comp_chain {
+                        shared_context
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .refresh_multi_char_completion(done_at);
+                    } else {
+                        conn_last_lookup_time = Some(done_at);
+                    }
                     continue;
                 }
 
@@ -531,6 +627,7 @@ async fn handle_client(
                             ctx_ref,
                             lookup_start,
                             overall_deadline,
+                            is_completion_burst,
                         )
                         .await
                     }
@@ -577,7 +674,15 @@ async fn handle_client(
                 } else {
                     write_client_response(&mut writer, b"4\n").await?;
                 }
-                conn_last_lookup_time = Some(Instant::now());
+                let done_at = Instant::now();
+                if matched_comp_chain {
+                    shared_context
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .refresh_multi_char_completion(done_at);
+                } else {
+                    conn_last_lookup_time = Some(done_at);
+                }
             }
             Request::Completion(prefix) => {
                 if prefix.is_empty() || prefix.len() > MAX_MIDASHI_BYTES {
@@ -642,12 +747,19 @@ async fn handle_client(
 
                 // 【ゼロレイテンシ・補完キャッシュ参照】
                 // タイピング中の同一文脈・同一プレフィックス補完は TCP 往復およびソートを完全バイパスして即答する
+                let track_multi_char_comp = !is_affix_comp && prefix_str.chars().count() >= 2;
                 if let Some(cached_comp) = proxy
                     .lookup_cache
                     .get_completion_by_ref(comp_ctx_key, &prefix_str)
                 {
                     trace!(?peer, prefix = ?prefix_str, "completion cache hit");
                     write_client_response(&mut writer, &cached_comp).await?;
+                    if track_multi_char_comp {
+                        shared_context
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .record_multi_char_completion(prefix_str.into_owned(), Instant::now());
+                    }
                     continue;
                 }
 
@@ -712,6 +824,12 @@ async fn handle_client(
                     write_client_response(&mut writer, &resp_arc).await?;
                 } else {
                     write_client_response(&mut writer, b"4\n").await?;
+                }
+                if track_multi_char_comp {
+                    shared_context
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_multi_char_completion(prefix_str.into_owned(), Instant::now());
                 }
             }
         }
@@ -829,6 +947,7 @@ fn rank_candidates_to_response_with_raw(
     ctx_ref: &[Arc<str>],
     lookup_start: Instant,
     overall_deadline: Duration,
+    is_completion_burst: bool,
     rank_midashi: &str,
     cands: &[&str],
     first_cold_skipped: bool,
@@ -838,7 +957,7 @@ fn rank_candidates_to_response_with_raw(
         return LookupOutcome {
             response: RawResponse::NotFound,
             top_candidate: None,
-            skip_cache: false,
+            skip_cache: first_cold_skipped,
             context_matched: false,
         };
     }
@@ -850,10 +969,11 @@ fn rank_candidates_to_response_with_raw(
         });
 
     if should_rank {
-        let ffi_deadline = compute_ffi_deadline(
+        let ffi_deadline = compute_ffi_deadline_for_lookup(
             lookup_start.elapsed(),
             overall_deadline,
             FFI_DEADLINE_MARGIN,
+            is_completion_burst,
         );
         let (reordered_opt, had_skipped, context_matched) = rank_with_budget_and_prewarm_cow(
             &proxy.predictor,
@@ -905,11 +1025,13 @@ fn rank_candidates_to_response_with_raw(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn rank_candidates_to_response(
     proxy: &Proxy,
     ctx_ref: &[Arc<str>],
     lookup_start: Instant,
     overall_deadline: Duration,
+    is_completion_burst: bool,
     rank_midashi: &str,
     cands: &[&str],
     first_cold_skipped: bool,
@@ -919,6 +1041,7 @@ fn rank_candidates_to_response(
         ctx_ref,
         lookup_start,
         overall_deadline,
+        is_completion_burst,
         rank_midashi,
         cands,
         first_cold_skipped,
@@ -928,18 +1051,19 @@ fn rank_candidates_to_response(
 
 /// 送りなし見出しの変換候補に混入した送りあり重複候補（例: `おおもり` の `大盛り`）を除外する。
 /// 除外後に候補が 0 件になる場合は、変換不能を防ぐため元の候補をそのまま維持する。
+/// 戻り値の第 2 要素はプローブが一時エラー・予算切れで未完了だったかを示し、`true` 時はキャッシュ固定を防ぐ。
 async fn filter_okuri_nashi_candidates<'a>(
     proxy: &Proxy,
     midashi: &str,
     cands: Vec<&'a str>,
     remaining: Duration,
-) -> Vec<&'a str> {
+) -> (Vec<&'a str>, bool) {
     if !crate::config::is_strict_okuri_enabled() || cands.len() <= 1 {
-        return cands;
+        return (cands, false);
     }
     let Some((last_c, ari_midashi)) = crate::okuri::okuri_nashi_probe_target(midashi, &cands)
     else {
-        return cands;
+        return (cands, false);
     };
 
     let probe_entry_opt = if let Some(cached) = proxy.lookup_cache.get_okuri_probe(&ari_midashi) {
@@ -951,7 +1075,7 @@ async fn filter_okuri_nashi_candidates<'a>(
             .min(Duration::from_millis(40))
             .min(remaining);
         if probe_timeout.is_zero() {
-            return cands;
+            return (cands, true);
         }
 
         let req = Request::Lookup(ari_midashi.as_bytes());
@@ -991,8 +1115,8 @@ async fn filter_okuri_nashi_candidates<'a>(
             })
             .await
         else {
-            // 一時タイムアウト・エラー時はネガティブキャッシュせずそのまま返す
-            return cands;
+            // 一時タイムアウト・エラー時はネガティブキャッシュせずそのまま返す（呼び出し元で skip_cache 扱い）
+            return (cands, true);
         };
         proxy
             .lookup_cache
@@ -1001,7 +1125,7 @@ async fn filter_okuri_nashi_candidates<'a>(
     };
 
     let Some(probe) = probe_entry_opt else {
-        return cands;
+        return (cands, false);
     };
 
     let kept: Vec<&'a str> = cands
@@ -1018,7 +1142,7 @@ async fn filter_okuri_nashi_candidates<'a>(
         })
         .collect();
 
-    if kept.is_empty() { cands } else { kept }
+    (if kept.is_empty() { cands } else { kept }, false)
 }
 
 /// 生レスポンスバイト列から、角括弧ブロック展開または通常パースを行い、ランキング・整形結果を返す。
@@ -1028,6 +1152,7 @@ async fn finalize_raw_response(
     ctx_ref: &[Arc<str>],
     lookup_start: Instant,
     overall_deadline: Duration,
+    is_completion_burst: bool,
     rank_midashi: &str,
     response: RawResponse,
     first_cold_skipped: bool,
@@ -1036,7 +1161,7 @@ async fn finalize_raw_response(
         return LookupOutcome {
             response,
             top_candidate: None,
-            skip_cache: false,
+            skip_cache: first_cold_skipped,
             context_matched: false,
         };
     }
@@ -1047,7 +1172,7 @@ async fn finalize_raw_response(
             return LookupOutcome {
                 response,
                 top_candidate: None,
-                skip_cache: false,
+                skip_cache: first_cold_skipped,
                 context_matched: false,
             };
         }
@@ -1056,6 +1181,7 @@ async fn finalize_raw_response(
             ctx_ref,
             lookup_start,
             overall_deadline,
+            is_completion_burst,
             rank_midashi,
             &unpacked,
             first_cold_skipped,
@@ -1070,6 +1196,7 @@ async fn finalize_raw_response(
             guard.should_rank(ctx_ref, rank_midashi)
         });
 
+    let mut probe_failed_flag = false;
     if has_multiple_candidates(&response) && (should_rank || strict_candidate) {
         let (filtered_owned, was_filtered): (Vec<String>, bool) = {
             let cands = parse_candidates_borrowed(&response);
@@ -1078,17 +1205,19 @@ async fn finalize_raw_response(
             } else {
                 let orig_len = cands.len();
                 let remaining = overall_deadline.saturating_sub(lookup_start.elapsed());
-                let filtered =
+                let (filtered, probe_failed) =
                     filter_okuri_nashi_candidates(proxy, rank_midashi, cands, remaining).await;
+                probe_failed_flag = probe_failed;
                 let was_f = filtered.len() < orig_len;
                 if should_rank || was_f {
                     // response を move 可能にするため、借用スライスが不要な unchanged パスでは
                     // 先にインデックス範囲ではなく response 借用スコープ内でランキング評価を行う
                     let ffi_deadline = should_rank.then(|| {
-                        compute_ffi_deadline(
+                        compute_ffi_deadline_for_lookup(
                             lookup_start.elapsed(),
                             overall_deadline,
                             FFI_DEADLINE_MARGIN,
+                            is_completion_burst,
                         )
                     });
                     if let Some(dl) = ffi_deadline {
@@ -1118,7 +1247,7 @@ async fn finalize_raw_response(
                         return LookupOutcome {
                             response: new_resp_opt.unwrap_or(response),
                             top_candidate,
-                            skip_cache: had_skipped || first_cold_skipped,
+                            skip_cache: had_skipped || first_cold_skipped || probe_failed_flag,
                             context_matched,
                         };
                     }
@@ -1135,9 +1264,10 @@ async fn finalize_raw_response(
                 ctx_ref,
                 lookup_start,
                 overall_deadline,
+                is_completion_burst,
                 rank_midashi,
                 &refs,
-                first_cold_skipped,
+                first_cold_skipped || probe_failed_flag,
             );
         }
     }
@@ -1158,29 +1288,30 @@ async fn finalize_raw_response(
     LookupOutcome {
         response,
         top_candidate,
-        skip_cache: first_cold_skipped,
+        skip_cache: first_cold_skipped || probe_failed_flag,
         context_matched: false,
     }
 }
 
 /// `azoo-key-skkserv` に対して送りあり見出しの活用バリエーションを並行照会し、
-/// 抽出された重複なしの語幹候補リストを返す。語幹が 1 件も得られなければ `None`。
+/// 抽出された重複なしの語幹候補リストと部分エラー有無（タイムアウト・失敗したバリエーションがあるか）を返す。
+/// 語幹が 1 件も得られなければ `None`。
 async fn expand_azookey_okuri(
     azookey: &Backend,
     midashi_str: &str,
     lookup_start: Instant,
     overall_deadline: Duration,
-) -> Option<Vec<String>> {
+) -> Option<(Vec<String>, bool)> {
     let variations = crate::okuri::expand_okuri_variations(midashi_str);
     if variations.is_empty() {
         return None;
     }
 
     let remaining_overall = overall_deadline.saturating_sub(lookup_start.elapsed());
-    let max_total_okuri = Duration::from_millis(600).min(remaining_overall);
+    let max_total_okuri = Duration::from_millis(520).min(remaining_overall);
     let okuri_timeout = azookey
         .timeout
-        .min(Duration::from_millis(300))
+        .min(Duration::from_millis(500))
         .min(max_total_okuri);
     if okuri_timeout.is_zero() {
         return None;
@@ -1205,7 +1336,7 @@ async fn expand_azookey_okuri(
             &var.query_midashi,
         );
         return (!stem_cands.is_empty())
-            .then(|| stem_cands.into_iter().map(str::to_owned).collect());
+            .then(|| (stem_cands.into_iter().map(str::to_owned).collect(), false));
     }
 
     // azoo-key-skkserv のコネクションプールを活用し、全活用形を完全並行照会
@@ -1228,11 +1359,18 @@ async fn expand_azookey_okuri(
     // 元のインデックス位置へ直接格納することで完了後の sort_by_key を不要化
     let mut ordered_hits: Vec<Option<(Vec<u8>, crate::okuri::OkuriVariation)>> =
         (0..total_vars).map(|_| None).collect();
+    let mut had_partial_error = false;
     while let Some(res) = join_set.join_next().await {
-        if let Ok((idx, Ok(Some(okuri_resp)), var)) = res
-            && idx < ordered_hits.len()
-        {
-            ordered_hits[idx] = Some((okuri_resp, var));
+        match res {
+            Ok((idx, Ok(Some(okuri_resp)), var)) => {
+                if let Some(slot) = ordered_hits.get_mut(idx) {
+                    *slot = Some((okuri_resp, var));
+                }
+            }
+            Ok((_, Ok(None), _)) => {}
+            Ok((_, Err(_), _)) | Err(_) => {
+                had_partial_error = true;
+            }
         }
     }
 
@@ -1263,13 +1401,16 @@ async fn expand_azookey_okuri(
     if unique_stems.is_empty() {
         None
     } else {
-        Some(unique_stems.into_iter().map(str::to_owned).collect())
+        Some((
+            unique_stems.into_iter().map(str::to_owned).collect(),
+            had_partial_error,
+        ))
     }
 }
 
 enum YaskkFirstLookupResult {
     Raw(RawResponse),
-    AzookeyOkuriStems(Vec<String>),
+    AzookeyOkuriStems(Vec<String>, bool),
 }
 
 /// `yaskkserv2` 優先モード時に `azoo-key-skkserv` へフォールバックするヘルパー。
@@ -1284,10 +1425,10 @@ async fn query_azookey_fallback(
     overall_deadline: Duration,
 ) -> YaskkFirstLookupResult {
     if is_okuri_candidate
-        && let Some(stems) =
+        && let Some((stems, had_partial_error)) =
             expand_azookey_okuri(&proxy.azookey, midashi_str, start, overall_deadline).await
     {
-        return YaskkFirstLookupResult::AzookeyOkuriStems(stems);
+        return YaskkFirstLookupResult::AzookeyOkuriStems(stems, had_partial_error);
     }
 
     let remaining = overall_deadline.saturating_sub(start.elapsed());
@@ -1432,6 +1573,7 @@ async fn handle_lookup_yaskkserv2_first(
     ctx_ref: &[Arc<str>],
     lookup_start: Instant,
     overall_deadline: Duration,
+    is_completion_burst: bool,
 ) -> LookupOutcome {
     let is_okuri_candidate =
         proxy.okuri_expansion && crate::okuri::has_okuri_variations(midashi_str);
@@ -1446,7 +1588,7 @@ async fn handle_lookup_yaskkserv2_first(
     )
     .await
     {
-        YaskkFirstLookupResult::AzookeyOkuriStems(stems) => {
+        YaskkFirstLookupResult::AzookeyOkuriStems(stems, had_partial_error) => {
             let stem_refs: Vec<&str> = stems.iter().map(|s| s.as_str()).collect();
             let norm_midashi = crate::okuri::normalize_okuri_midashi_key(midashi_str);
             rank_candidates_to_response(
@@ -1454,9 +1596,10 @@ async fn handle_lookup_yaskkserv2_first(
                 ctx_ref,
                 lookup_start,
                 overall_deadline,
+                is_completion_burst,
                 &norm_midashi,
                 &stem_refs,
-                false,
+                had_partial_error,
             )
         }
         YaskkFirstLookupResult::Raw(response) => {
@@ -1473,6 +1616,7 @@ async fn handle_lookup_yaskkserv2_first(
                 ctx_ref,
                 lookup_start,
                 overall_deadline,
+                is_completion_burst,
                 midashi_str,
                 response,
                 false,
@@ -1510,21 +1654,26 @@ async fn handle_lookup_azookey_first(
                         is_found(resp).then(|| resp.to_vec())
                     })
                     .await
-                    .ok()
-                    .flatten()
             }))
         } else {
             None
         };
 
-        if let Some(stems) =
+        if let Some((stems, had_partial_error)) =
             expand_azookey_okuri(&proxy.azookey, midashi_str, lookup_start, overall_deadline).await
         {
             let mut merged_cands: Vec<&str> = stems.iter().map(|s| s.as_str()).collect();
 
             // 元の見出し語で並列照会した yaskkserv2 の全候補（異体字・専門用語・注釈付き）を末尾に重複排除マージ
+            let mut fb_error = fb_timeout.is_zero();
             let fallback_resp_opt = if let Some(handle) = fb_handle {
-                handle.await.ok().flatten()
+                match handle.await {
+                    Ok(Ok(opt)) => opt,
+                    Ok(Err(_)) | Err(_) => {
+                        fb_error = true;
+                        None
+                    }
+                }
             } else {
                 None
             };
@@ -1543,9 +1692,10 @@ async fn handle_lookup_azookey_first(
                 ctx_ref,
                 lookup_start,
                 overall_deadline,
+                is_completion_burst,
                 &norm_midashi,
                 &merged_cands,
-                false,
+                had_partial_error || fb_error,
             );
         } else if let Some(handle) = fb_handle {
             // 送り展開で語幹が得られなかった場合は通常パスへ委ねるため並列 yaskkserv2 をキャンセル
@@ -1582,10 +1732,11 @@ async fn handle_lookup_azookey_first(
             && crate::okuri::parse_okuri_midashi_extended(midashi_str).is_none()
             && let Some(first) = extract_first_candidate(&response)
         {
-            let first_check_deadline = compute_ffi_deadline(
+            let first_check_deadline = compute_ffi_deadline_for_lookup(
                 lookup_start.elapsed(),
                 overall_deadline,
                 FFI_DEADLINE_MARGIN + Duration::from_millis(30),
+                is_completion_burst,
             );
             let (in_dict, cold_skipped) =
                 crate::system_dict::is_annotated_or_in_dict_parsed_budgeted(
@@ -1626,15 +1777,24 @@ async fn handle_lookup_azookey_first(
                 Duration::from_millis(40)
             };
             let fb_timeout = proxy.yaskkserv2.timeout.min(cap_ms).min(remaining_fb);
-            if !fb_timeout.is_zero()
-                && let Ok(Some(fallback_resp)) = proxy
+            if fb_timeout.is_zero() {
+                first_cold_skipped = true;
+            } else {
+                match proxy
                     .yaskkserv2
                     .query_with_visitor(request, fb_timeout, |resp| {
                         is_found(resp).then(|| resp.to_vec())
                     })
                     .await
-            {
-                fallback_resp_buf = Some(fallback_resp);
+                {
+                    Ok(Some(fallback_resp)) => {
+                        fallback_resp_buf = Some(fallback_resp);
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        first_cold_skipped = true;
+                    }
+                }
             }
         }
     }
@@ -1646,16 +1806,17 @@ async fn handle_lookup_azookey_first(
         let fb_cands = crate::encoding::parse_candidates_unpacked_borrowed(fb_buf);
         append_unique_by_clean(&mut merged, fb_cands);
         let remaining = overall_deadline.saturating_sub(lookup_start.elapsed());
-        let filtered =
+        let (filtered, probe_failed) =
             filter_okuri_nashi_candidates(proxy, midashi_str, merged, remaining).await;
         return rank_candidates_to_response(
             proxy,
             ctx_ref,
             lookup_start,
             overall_deadline,
+            is_completion_burst,
             midashi_str,
             &filtered,
-            first_cold_skipped,
+            first_cold_skipped || probe_failed,
         );
     }
 
@@ -1664,6 +1825,7 @@ async fn handle_lookup_azookey_first(
         ctx_ref,
         lookup_start,
         overall_deadline,
+        is_completion_burst,
         midashi_str,
         response,
         first_cold_skipped,
@@ -1819,14 +1981,18 @@ async fn lookup_single_backend(
 }
 
 #[inline]
-fn compute_ffi_deadline(
+fn compute_ffi_deadline_for_lookup(
     elapsed: Duration,
     overall_deadline: Duration,
     reserve: Duration,
+    is_completion_burst: bool,
 ) -> std::time::Instant {
     let remaining_for_ffi = overall_deadline
         .saturating_sub(elapsed)
         .saturating_sub(reserve);
+    if is_completion_burst {
+        return std::time::Instant::now() + remaining_for_ffi.min(COMPLETION_BURST_FFI_BUDGET);
+    }
     if remaining_for_ffi < MIN_COLD_FFI_REMAINING {
         // 新たにコールド FFI を開始する余裕がない場合は即時期限切れを返し、キャッシュ参照のみ許可する
         return std::time::Instant::now();

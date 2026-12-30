@@ -280,9 +280,31 @@ impl FrequencyPredictor {
         &mut self,
         dict_path: P,
     ) -> anyhow::Result<()> {
+        let _ = self.import_from_skk_dict_inner(dict_path, false)?;
+        Ok(())
+    }
+
+    /// macSKK などのユーザー辞書 (skk-jisyo.utf8) をパースし、
+    /// 既存の seed ファイル（`frequencies` / `context_frequencies`）から差分がある場合のみ保存する。
+    /// ファイルが存在しない場合は初回作成として保存し `Ok(true)` を返す。
+    pub fn import_from_skk_dict_if_changed<P: AsRef<Path>>(
+        &mut self,
+        dict_path: P,
+    ) -> anyhow::Result<bool> {
+        self.import_from_skk_dict_inner(dict_path, true)
+    }
+
+    fn import_from_skk_dict_inner<P: AsRef<Path>>(
+        &mut self,
+        dict_path: P,
+        only_save_if_changed: bool,
+    ) -> anyhow::Result<bool> {
         let bytes = read_file_with_limit(dict_path.as_ref(), MAX_DICT_FILE_BYTES)?;
         let content = String::from_utf8(bytes)?;
         self.reload_raw_if_exists()?;
+        let file_existed = self.storage_path.as_ref().is_some_and(|p| p.exists());
+        let prev_frequencies = only_save_if_changed.then(|| self.frequencies.clone());
+        let prev_context = only_save_if_changed.then(|| self.context_frequencies.clone());
 
         let mut seen_midashi: FxHashSet<String> = FxHashSet::default();
         for line in content.lines() {
@@ -337,8 +359,18 @@ impl FrequencyPredictor {
             let _ = self.merge_default_presets_raw();
         }
 
-        // エイリアス展開前のクリーンなデータを保存する
-        self.save()
+        let changed = match (prev_frequencies, prev_context) {
+            (Some(pf), Some(pc)) => {
+                !file_existed || self.frequencies != pf || self.context_frequencies != pc
+            }
+            _ => true,
+        };
+
+        // エイリアス展開前のクリーンなデータを保存する（差分なし＋スキップ指定時は保存しない）
+        if !only_save_if_changed || changed {
+            self.save()?;
+        }
+        Ok(changed)
     }
 
     /// macSKK などのユーザー辞書 (skk-jisyo.utf8) をパースし、
@@ -2527,5 +2559,42 @@ mod tests {
         let mut p_dangling = FrequencyPredictor::new_unloaded(Some(dangling_seed.clone()));
         assert!(p_dangling.init_seed(false).is_err());
         assert!(p_dangling.save().is_err());
+    }
+
+    #[test]
+    fn test_import_from_skk_dict_if_changed_skips_redundant_writes() {
+        use std::io::Write;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let dict_path = dir.path().join("skk-jisyo.utf8");
+        let seed_path = dir.path().join("seed.json");
+
+        {
+            let mut f = fs::File::create(&dict_path).unwrap();
+            writeln!(f, ";; okuri-nasi entries.").unwrap();
+            writeln!(f, "こうほ /候補/好捕/").unwrap();
+        }
+
+        // 1回目: seed ファイル未作成のため Ok(true) を返し保存する
+        let mut p = FrequencyPredictor::new_unloaded(Some(seed_path.clone()));
+        assert!(p.import_from_skk_dict_if_changed(&dict_path).unwrap());
+        assert!(seed_path.exists());
+
+        // 2回目: 同一辞書内容のため Ok(false) を返し再保存をスキップする
+        let mut p2 = FrequencyPredictor::new_unloaded(Some(seed_path.clone()));
+        assert!(!p2.import_from_skk_dict_if_changed(&dict_path).unwrap());
+
+        // 3回目: 候補順が変化した場合は Ok(true) を返し更新する
+        {
+            let mut f = fs::File::create(&dict_path).unwrap();
+            writeln!(f, ";; okuri-nasi entries.").unwrap();
+            writeln!(f, "こうほ /好捕/候補/").unwrap();
+        }
+        let mut p3 = FrequencyPredictor::new_unloaded(Some(seed_path));
+        assert!(p3.import_from_skk_dict_if_changed(&dict_path).unwrap());
+        let map = p3.frequencies.get("こうほ").unwrap();
+        assert_eq!(map.get("好捕").copied(), Some(2));
+        assert_eq!(map.get("候補").copied(), Some(1));
     }
 }

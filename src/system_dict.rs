@@ -413,7 +413,7 @@ fn query_system_dict_definition_budgeted(
 /// システム辞書判定のインメモリキャッシュ（最大20,000件、O(1) 真の LRU 退去）
 const MAX_CACHE_ENTRIES: usize = 20_000;
 /// バックグラウンド事前登録キューの上限件数
-const MAX_PREWARM_QUEUE: usize = 256;
+const MAX_PREWARM_QUEUE: usize = 512;
 
 pub struct SystemDictCache {
     cache: Mutex<LruCore<Arc<str>, bool>>,

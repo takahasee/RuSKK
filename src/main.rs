@@ -31,14 +31,21 @@ async fn main() -> anyhow::Result<()> {
         Some(ruskkserv::config::Command::ImportUserDict { path, send_reload }) => {
             info!("Importing frequencies from {:?}", path);
             let mut predictor = FrequencyPredictor::new_unloaded(history_path);
-            if let Err(e) = predictor.import_from_skk_dict_file_only(&path) {
-                tracing::error!("Failed to import from skk dict: {}", e);
-                std::process::exit(1);
-            }
-            info!("Successfully imported frequencies and ensured context presets.");
-            // --send-reload が指定された場合、実行中の ruskkserv プロセスに SIGHUP を送りホットリロードを行う
-            if send_reload {
-                send_sighup_to_ruskkserv();
+            let changed = match predictor.import_from_skk_dict_if_changed(&path) {
+                Ok(changed) => changed,
+                Err(e) => {
+                    tracing::error!("Failed to import from skk dict: {}", e);
+                    std::process::exit(1);
+                }
+            };
+            if changed {
+                info!("Successfully imported frequencies and ensured context presets.");
+                // --send-reload が指定された場合、実行中の ruskkserv プロセスに SIGHUP を送りホットリロードを行う
+                if send_reload {
+                    send_sighup_to_ruskkserv();
+                }
+            } else {
+                info!("No frequency changes detected; skipping save and SIGHUP reload.");
             }
             return Ok(());
         }
@@ -192,12 +199,23 @@ async fn reload_on_sighup(
 
             match reloaded {
                 Ok(Ok((next, used_default_presets))) => {
-                    {
+                    let unchanged = {
                         let mut guard = predictor.write().unwrap_or_else(|e| e.into_inner());
-                        *guard = next;
+                        if guard.frequencies == next.frequencies
+                            && guard.context_frequencies == next.context_frequencies
+                        {
+                            true
+                        } else {
+                            *guard = next;
+                            false
+                        }
+                    };
+                    if unchanged {
+                        info!(path = ?p, "predictor unchanged on SIGHUP — preserving lookup cache");
+                    } else {
+                        lookup_cache.clear();
+                        info!(path = ?p, "predictor reloaded successfully");
                     }
-                    lookup_cache.clear();
-                    info!(path = ?p, "predictor reloaded successfully");
                     if used_default_presets {
                         tracing::warn!(
                             "context_frequencies is empty after reload — using built-in default presets"

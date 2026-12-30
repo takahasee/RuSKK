@@ -4156,3 +4156,236 @@ async fn test_proxy_rejects_oversized_midashi_without_upstream_amplification_and
     proxy_handle.abort();
     upstream_handle.abort();
 }
+
+/// macSKK の 2 本接続プール（`SKKServConnectionPool`）を跨いだ 2 文字以上補完直後の連続 Lookup バーストが
+/// 直前確定文脈（`病院`）を汚染せず、次の手動変換（`1みr ` → `診`）が維持されることを検証する。
+#[tokio::test]
+async fn test_proxy_multi_conn_completion_burst_preserves_context() {
+    let yaskk_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let yaskk_addr = yaskk_listener.local_addr().unwrap();
+    let yaskk_handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = yaskk_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                while let Ok(n) = stream.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let req = &buf[..n];
+                    if req.starts_with("1びょういん ".as_bytes()) {
+                        let _ = stream.write_all("1/病院/\n".as_bytes()).await;
+                    } else if req.starts_with("4にか ".as_bytes()) {
+                        let _ = stream
+                            .write_all("1/にか/にかい/にかいめ/\n".as_bytes())
+                            .await;
+                    } else if req.starts_with("1にかい ".as_bytes()) {
+                        let _ = stream.write_all("1/二回/\n".as_bytes()).await;
+                    } else if req.starts_with("1にかいめ ".as_bytes()) {
+                        let _ = stream.write_all("1/二回目/\n".as_bytes()).await;
+                    } else if req.starts_with("1みr ".as_bytes()) {
+                        let _ = stream.write_all("1/見/観/診/\n".as_bytes()).await;
+                    } else {
+                        let _ = stream.write_all(b"4\n").await;
+                    }
+                }
+            });
+        }
+    });
+
+    let mut predictor = FrequencyPredictor::new(None);
+    predictor.context_frequencies.insert("病院".to_string(), {
+        let mut m = HashMap::default();
+        m.insert("診る".to_string(), 10);
+        m
+    });
+    predictor.context_frequencies.insert("二回".to_string(), {
+        let mut m = HashMap::default();
+        m.insert("観る".to_string(), 50);
+        m
+    });
+    predictor.context_frequencies.insert("二回目".to_string(), {
+        let mut m = HashMap::default();
+        m.insert("観る".to_string(), 50);
+        m
+    });
+    predictor.expand_aliases();
+
+    let shared_predictor: SharedPredictor = Arc::new(RwLock::new(predictor));
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    drop(proxy_listener);
+
+    let proxy = Proxy {
+        listen: proxy_addr.to_string(),
+        azookey: Backend::new(
+            "mock-azookey-down",
+            "127.0.0.1:1".parse().unwrap(),
+            UpstreamEncoding::Utf8,
+            Duration::from_millis(20),
+        ),
+        yaskkserv2: Backend::new(
+            "mock-yaskkserv2",
+            yaskk_addr,
+            UpstreamEncoding::Utf8,
+            Duration::from_millis(200),
+        ),
+        backend_order: BackendOrder::Yaskkserv2First,
+        predictor: shared_predictor,
+        lookup_cache: Default::default(),
+        okuri_expansion: false,
+        context_ranking: true,
+        annotation_priority: false,
+    };
+
+    let proxy_handle = tokio::spawn(async move {
+        let _ = proxy.run().await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut conn1 = TcpStream::connect(proxy_addr).await.unwrap();
+    let mut conn2 = TcpStream::connect(proxy_addr).await.unwrap();
+    let mut buf = [0u8; 512];
+
+    // 1. conn1 で「病院」を変換
+    conn1.write_all("1びょういん \n".as_bytes()).await.unwrap();
+    let n = conn1.read(&mut buf).await.unwrap();
+    assert_eq!(String::from_utf8_lossy(&buf[..n]), "1/病院/\n");
+
+    // 2. 80ms 後に conn1 で 2 文字補完 `4にか `、直後に conn2 で `1にかい `、続いて conn1 で `1にかいめ ` を送信
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    conn1.write_all("4にか \n".as_bytes()).await.unwrap();
+    let _ = conn1.read(&mut buf).await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    conn2.write_all("1にかい \n".as_bytes()).await.unwrap();
+    let n = conn2.read(&mut buf).await.unwrap();
+    assert_eq!(String::from_utf8_lossy(&buf[..n]), "1/二回/\n");
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    conn1.write_all("1にかいめ \n".as_bytes()).await.unwrap();
+    let n = conn1.read(&mut buf).await.unwrap();
+    assert_eq!(String::from_utf8_lossy(&buf[..n]), "1/二回目/\n");
+
+    // 3. 200ms 後の手動変換 `1みr ` では「二回」「二回目」に汚染されず「病院」文脈で「診」が第1候補になること
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    conn2.write_all("1みr \n".as_bytes()).await.unwrap();
+    let n = conn2.read(&mut buf).await.unwrap();
+    assert_eq!(String::from_utf8_lossy(&buf[..n]), "1/診/見/観/\n");
+
+    drop(conn1);
+    drop(conn2);
+    proxy_handle.abort();
+    yaskk_handle.abort();
+}
+
+/// 送りあり展開（`expand_azookey_okuri`）の一部バリエーションがタイムアウトした際、
+/// 1 回目は成功した語幹候補のみを返しつつキャッシュ固定せず（`skip_cache = true`）、
+/// 2 回目の再変換で遅延が解消した際に欠落していた語幹候補も含めて全候補が返ることを検証する。
+#[tokio::test]
+async fn test_proxy_okuri_partial_timeout_does_not_poison_cache() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let delay_second = Arc::new(AtomicBool::new(true));
+    let delay_flag = Arc::clone(&delay_second);
+
+    let yaskk_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let yaskk_addr = yaskk_listener.local_addr().unwrap();
+    let yaskk_handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = yaskk_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                while let Ok(n) = stream.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let _ = stream.write_all(b"4\n").await;
+                }
+            });
+        }
+    });
+
+    let azoo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let azoo_addr = azoo_listener.local_addr().unwrap();
+    let azoo_handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = azoo_listener.accept().await {
+            let delay_flag = Arc::clone(&delay_flag);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                while let Ok(n) = stream.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let req = &buf[..n];
+                    if req.starts_with("1かく ".as_bytes()) {
+                        let _ = stream.write_all("1/書く/\n".as_bytes()).await;
+                    } else if req.starts_with("1かき ".as_bytes()) {
+                        if delay_flag.load(Ordering::SeqCst) {
+                            tokio::time::sleep(Duration::from_millis(650)).await;
+                        }
+                        let _ = stream.write_all("1/描き/\n".as_bytes()).await;
+                    } else {
+                        let _ = stream.write_all(b"4\n").await;
+                    }
+                }
+            });
+        }
+    });
+
+    let shared_predictor: SharedPredictor = Arc::new(RwLock::new(FrequencyPredictor::new(None)));
+    let lookup_cache = Arc::new(ruskkserv::cache::LookupCache::default());
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    drop(proxy_listener);
+
+    let proxy = Proxy {
+        listen: proxy_addr.to_string(),
+        azookey: Backend::new(
+            "mock-azookey-partial",
+            azoo_addr,
+            UpstreamEncoding::Utf8,
+            Duration::from_millis(250),
+        ),
+        yaskkserv2: Backend::new(
+            "mock-yaskkserv2-miss",
+            yaskk_addr,
+            UpstreamEncoding::Utf8,
+            Duration::from_millis(100),
+        ),
+        backend_order: BackendOrder::Yaskkserv2First,
+        predictor: shared_predictor,
+        lookup_cache: Arc::clone(&lookup_cache),
+        okuri_expansion: true,
+        context_ranking: false,
+        annotation_priority: false,
+    };
+
+    let proxy_handle = tokio::spawn(async move {
+        let _ = proxy.run().await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    let mut buf = [0u8; 512];
+
+    // 1 回目: `かき` のみ 650ms 遅延でタイムアウト -> `書` だけ返り、不完全結果なのでキャッシュされないこと
+    client.write_all("1かk \n".as_bytes()).await.unwrap();
+    let n = client.read(&mut buf).await.unwrap();
+    assert_eq!(String::from_utf8_lossy(&buf[..n]), "1/書/\n");
+    assert!(
+        lookup_cache.get_by_ref(None, "かk").is_none(),
+        "partial timeout result must not be stored in LookupCache"
+    );
+
+    // 2 回目: 遅延解消後の再変換では `書` と `描` の両方が返り、キャッシュにも格納されること
+    delay_second.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    client.write_all("1かk \n".as_bytes()).await.unwrap();
+    let n = client.read(&mut buf).await.unwrap();
+    assert_eq!(String::from_utf8_lossy(&buf[..n]), "1/書/描/\n");
+    assert!(lookup_cache.get_by_ref(None, "かk").is_some());
+
+    drop(client);
+    proxy_handle.abort();
+    yaskk_handle.abort();
+    azoo_handle.abort();
+}
